@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * pi-ledger-memory v3.0.0 — Pi Coding Agent 独立零依赖安装器
+ * pi-ledger-memory 独立零依赖安装器（随 npm 包与独立仓库发布）
  *
  * 将扩展与自包含 @ledger-memory/core 部署至 ~/.pi/agent/extensions/ledger-memory/，
  * 安装前自动备份既有配置。
@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(__dirname, "..");
+const pkgMeta = JSON.parse(fs.readFileSync(path.join(pkgRoot, "package.json"), "utf8"));
 const piAgentDir = process.env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent");
 const extDir = path.join(piAgentDir, "extensions", "ledger-memory");
 const piCfgPath = path.join(piAgentDir, "ledger-memory.json");
@@ -36,7 +37,10 @@ for (const fp of [piCfgPath, path.join(extDir, "index.ts")]) {
   }
 }
 if (backedFiles.length > 0) {
-  writeAtomic(path.join(backupDir, "manifest.json"), JSON.stringify({ platform: "pi", backupId, files: backedFiles }, null, 2));
+  writeAtomic(
+    path.join(backupDir, "manifest.json"),
+    JSON.stringify({ platform: "pi", backupId, files: backedFiles }, null, 2)
+  );
 }
 
 // 2. 拷贝自包含 core 与 index.ts
@@ -52,7 +56,7 @@ writeAtomic(
   JSON.stringify(
     {
       name: "pi-ledger-memory",
-      version: "3.0.0",
+      version: pkgMeta.version,
       protocolV4: true,
       daemonBridge: true,
       coreEntry,
@@ -75,7 +79,7 @@ writeAtomic(
   JSON.stringify(
     {
       enabled: prevCfg.enabled !== false,
-      version: "3.0.0",
+      version: pkgMeta.version,
       updatedAt: new Date().toISOString(),
     },
     null,
@@ -83,5 +87,11 @@ writeAtomic(
   ) + "\n"
 );
 
-console.log(JSON.stringify({ ok: true, platform: "pi", version: "3.0.0", backupId, extensionDir: extDir, configPath: piCfgPath }, null, 2));
+console.log(
+  JSON.stringify(
+    { ok: true, platform: "pi", version: pkgMeta.version, backupId, extensionDir: extDir, configPath: piCfgPath },
+    null,
+    2
+  )
+);
 console.log("💡 桌面可视化控制台「记忆枢纽」请从 GitHub Releases 获取: https://github.com/18477514055/ledger-memory/releases");

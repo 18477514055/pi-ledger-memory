@@ -1,4 +1,4 @@
-// ../../../antigravity-workspace/ledger-memory/packages/core/src/protocol.js
+// packages/core/src/protocol.js
 import fs from "node:fs";
 import path from "node:path";
 var MANIFEST_FILE_V4 = ".ledger-memory.json";
@@ -51,7 +51,7 @@ function fingerprintBrandOf(manifest, projectRoot = null) {
   return protocolVersionOf(manifest, fn) >= PROTOCOL_V4 ? "v4" : "v3";
 }
 
-// ../../../antigravity-workspace/ledger-memory/packages/core/src/utils.js
+// packages/core/src/utils.js
 import fs2 from "node:fs";
 import path2 from "node:path";
 import os from "node:os";
@@ -252,7 +252,7 @@ function getArchiveSubdir(date = /* @__PURE__ */ new Date(), mode = "month") {
   return `${y}-${m}/week${weekOfMonth}`;
 }
 
-// ../../../antigravity-workspace/ledger-memory/packages/core/src/fingerprint.js
+// packages/core/src/fingerprint.js
 import fs3 from "node:fs";
 import path3 from "node:path";
 import crypto2 from "node:crypto";
@@ -530,7 +530,7 @@ function stampFileIfInMemoryRoot(memoryRoot, filePath, meta) {
   return stamped;
 }
 
-// ../../../antigravity-workspace/ledger-memory/packages/core/src/manifest-mirror.js
+// packages/core/src/manifest-mirror.js
 import fs4 from "node:fs";
 import path4 from "node:path";
 var MANIFEST_MIRROR_NAME = MANIFEST_FILE_V4;
@@ -609,7 +609,7 @@ function syncManifestMirror(projectRoot, manifest) {
   return { ok: true, fileName, mirrorPath };
 }
 
-// ../../../antigravity-workspace/ledger-memory/packages/core/src/backup.js
+// packages/core/src/backup.js
 import fs5 from "node:fs";
 import path5 from "node:path";
 var BACKUP_DIR = "_backup";
@@ -646,7 +646,7 @@ function readBackup(memoryRoot, targetFilePath, kindLabel = "") {
   return readTextSafe(bakPath);
 }
 
-// ../../../antigravity-workspace/ledger-memory/packages/core/src/memory-role-guard.js
+// packages/core/src/memory-role-guard.js
 import fs6 from "node:fs";
 import path6 from "node:path";
 var CORE_ROLES = ["active", "decisions", "journal", "goals", "lessons", "principles"];
@@ -706,7 +706,7 @@ function refuseMemoryRoleCollision(memoryRoot, manifest, targetKind, targetAbs, 
   return { ok: true };
 }
 
-// ../../../antigravity-workspace/ledger-memory/packages/core/src/settings.js
+// packages/core/src/settings.js
 import path7 from "node:path";
 var PRECEDENCE_PANEL = "panel";
 var PRECEDENCE_PROJECT = "project";
@@ -1920,12 +1920,12 @@ function resolveEffectiveSettings(manifest = null, panelSettings = null, platfor
   return normalizeSettings(effective, platform);
 }
 
-// ../../../antigravity-workspace/ledger-memory/packages/core/src/project.js
+// packages/core/src/project.js
 import fs8 from "node:fs";
 import path9 from "node:path";
 import os3 from "node:os";
 
-// ../../../antigravity-workspace/ledger-memory/packages/core/src/logs-capsule.js
+// packages/core/src/logs-capsule.js
 import fs7 from "node:fs";
 import os2 from "node:os";
 import path8 from "node:path";
@@ -2693,7 +2693,7 @@ function recallTranscript(conversationId, {
   };
 }
 
-// ../../../antigravity-workspace/ledger-memory/packages/core/src/project.js
+// packages/core/src/project.js
 var CORE_RESERVED_NAMES = /* @__PURE__ */ new Set([
   "ledger",
   "decisions",
@@ -3637,7 +3637,7 @@ function migrateProjectLedger(projectRoot, { op = "v4", dryRun = true } = {}) {
   return { ok: false, error: `\u672A\u77E5\u8FC1\u79FB\u64CD\u4F5C op=${op}\uFF0C\u4EC5\u652F\u6301 "v4"\u3001"v3" \u6216 "split"\u3002` };
 }
 
-// ../../../antigravity-workspace/ledger-memory/packages/core/src/cards.js
+// packages/core/src/cards.js
 import fs9 from "node:fs";
 import path10 from "node:path";
 var SAFE_CARD_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
@@ -4074,7 +4074,7 @@ function buildCardIndex(projectRoot, kind = "decisions", { modelScores = {}, wri
   return { ok: true, kind, count: ranked.length, items: ranked, markdown };
 }
 
-// ../../../antigravity-workspace/ledger-memory/packages/core/src/ledger.js
+// packages/core/src/ledger.js
 import fs10 from "node:fs";
 import path11 from "node:path";
 import crypto3 from "node:crypto";
@@ -4941,7 +4941,7 @@ function writePrinciplesWithAuth(projectRoot, { content, conversationId = "unkno
   return { ok: true, etag: computeEtag(finalRaw) };
 }
 
-// ../../../antigravity-workspace/ledger-memory/packages/core/src/extensions.js
+// packages/core/src/extensions.js
 import fs11 from "node:fs";
 import path12 from "node:path";
 var EXTENSION_MODES = /* @__PURE__ */ new Set([
@@ -5164,7 +5164,7 @@ function removeExtension(projectRoot, id, { deleteFiles = false } = {}) {
   return { ok: true, removed: id };
 }
 
-// ../../../antigravity-workspace/ledger-memory/packages/core/src/search.js
+// packages/core/src/search.js
 import fs12 from "node:fs";
 import path13 from "node:path";
 function tokenizeQuery(query) {
@@ -5343,7 +5343,7 @@ function searchMemory(projectRoot, {
   };
 }
 
-// ../../../antigravity-workspace/ledger-memory/packages/core/src/file-anchor.js
+// packages/core/src/file-anchor.js
 import fs13 from "node:fs";
 import path14 from "node:path";
 var FILE_ANCHOR_WEIGHTS = {
@@ -5548,7 +5548,7 @@ function renderSurfaceMap(projectRoot, { focusFiles = [], limit = 8 } = {}) {
   return lines.join("\n");
 }
 
-// ../../../antigravity-workspace/ledger-memory/packages/core/src/epilogue.js
+// packages/core/src/epilogue.js
 var EPILOGUE_MAX_CHARS = 420;
 var MEMORY_QUERY_TOOLS = /* @__PURE__ */ new Set([
   "ledger_search",
@@ -5636,7 +5636,7 @@ ${tips}`;
   };
 }
 
-// ../../../antigravity-workspace/ledger-memory/packages/core/src/tail-focus.js
+// packages/core/src/tail-focus.js
 import fs14 from "node:fs";
 var TAIL_RATIO = 0.16;
 var TAIL_BUDGET_RATIO = 0.48;
@@ -5896,7 +5896,7 @@ function detectStaleLedgerBanners(activeContent, { latestActivityMs = 0, nowMs =
   };
 }
 
-// ../../../antigravity-workspace/ledger-memory/packages/core/src/compactor.js
+// packages/core/src/compactor.js
 import fs15 from "node:fs";
 import path15 from "node:path";
 var CAPSULE_DIR_NAME = "capsules";
@@ -6299,14 +6299,14 @@ function runHighFidelityCompaction({
   };
 }
 
-// ../../../antigravity-workspace/ledger-memory/packages/core/src/external-compactor.js
+// packages/core/src/external-compactor.js
 import fs17 from "node:fs";
 import path18 from "node:path";
 
-// ../../../antigravity-workspace/ledger-memory/packages/core/src/injection.js
+// packages/core/src/injection.js
 import path17 from "node:path";
 
-// ../../../antigravity-workspace/ledger-memory/packages/core/src/capabilities.js
+// packages/core/src/capabilities.js
 import fs16 from "node:fs";
 import path16 from "node:path";
 var PLUGIN_VERSION = CORE_VERSION;
@@ -6403,7 +6403,7 @@ function renderUnenabledCapabilitiesAndUpgrade(projectRoot, manifest) {
   ].join("\n");
 }
 
-// ../../../antigravity-workspace/ledger-memory/packages/core/src/injection.js
+// packages/core/src/injection.js
 function sessionStatePath(conversationId) {
   const safeId = String(conversationId || "default").replace(/[^a-zA-Z0-9_-]/g, "_");
   return path17.join(getPluginDataDir(), `session-state-${safeId}.json`);
@@ -6983,7 +6983,7 @@ ${st.pendingReceipts.map((r) => `> - ${r}`).join("\n")}`);
   return pieces.length > 0 ? pieces.join("\n\n") : null;
 }
 
-// ../../../antigravity-workspace/ledger-memory/packages/core/src/external-compactor.js
+// packages/core/src/external-compactor.js
 function inspectCompactionHistory(transcriptPath) {
   if (!transcriptPath || !fs17.existsSync(transcriptPath)) {
     return { ok: false, error: "\u672A\u627E\u5230 transcript.jsonl \u6587\u4EF6", events: [] };
@@ -7177,7 +7177,7 @@ async function launchRelayConversation({
   return { ok: true, response: JSON.parse(text) };
 }
 
-// ../../../antigravity-workspace/ledger-memory/packages/core/src/board-service.js
+// packages/core/src/board-service.js
 import fs18 from "node:fs";
 import path19 from "node:path";
 var BOARD_MAX_FILE_BYTES = 8 * 1024 * 1024;
