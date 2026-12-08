@@ -1,0 +1,5 @@
+node_modules/
+*.log
+*-ledger-memory/
+.dsh-ledger.json
+.ledger-memory.json
