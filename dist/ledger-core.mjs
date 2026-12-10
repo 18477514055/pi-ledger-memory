@@ -118,21 +118,35 @@ function isUnderReal(baseDir, targetPath) {
   if (rel === "") return true;
   return !rel.startsWith("..") && !path2.isAbsolute(rel);
 }
-function ensureDir(dirPath) {
-  fs2.mkdirSync(dirPath, { recursive: true });
+function ensureDir(dirPath, { mode } = {}) {
+  fs2.mkdirSync(dirPath, mode !== void 0 ? { recursive: true, mode } : { recursive: true });
 }
-function writeFileAtomic(filePath, content) {
+function writeFileAtomic(filePath, content, { mode } = {}) {
   ensureDir(path2.dirname(filePath));
   const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
-  fs2.writeFileSync(tmpPath, content, "utf8");
   try {
-    fs2.renameSync(tmpPath, filePath);
-  } catch {
-    fs2.writeFileSync(filePath, content, "utf8");
+    fs2.writeFileSync(tmpPath, content, mode !== void 0 ? { encoding: "utf8", mode } : "utf8");
     try {
-      fs2.unlinkSync(tmpPath);
+      fs2.renameSync(tmpPath, filePath);
+    } catch {
+      fs2.writeFileSync(filePath, content, mode !== void 0 ? { encoding: "utf8", mode } : "utf8");
+      try {
+        fs2.unlinkSync(tmpPath);
+      } catch {
+      }
+    }
+    if (mode !== void 0 && process.platform !== "win32") {
+      try {
+        fs2.chmodSync(filePath, mode);
+      } catch {
+      }
+    }
+  } catch (err) {
+    try {
+      if (fs2.existsSync(tmpPath)) fs2.unlinkSync(tmpPath);
     } catch {
     }
+    throw err;
   }
 }
 function readJsonSafe(filePath, fallback = null) {
@@ -143,8 +157,8 @@ function readJsonSafe(filePath, fallback = null) {
     return fallback;
   }
 }
-function writeJsonAtomic(filePath, data) {
-  writeFileAtomic(filePath, JSON.stringify(data, null, 2) + "\n");
+function writeJsonAtomic(filePath, data, opts = {}) {
+  writeFileAtomic(filePath, JSON.stringify(data, null, 2) + "\n", opts);
 }
 function readTextSafe(filePath) {
   try {
@@ -161,6 +175,18 @@ function getLedgerMemoryHome() {
 }
 function getPluginDataDir() {
   return getLedgerMemoryHome();
+}
+function getPluginBackupRoot() {
+  const dir = path2.join(getLedgerMemoryHome(), "plugin-backups");
+  ensureDir(dir);
+  return dir;
+}
+function getRuntimeRoot(platform = "") {
+  const base = path2.join(getLedgerMemoryHome(), "runtime");
+  const safe = String(platform || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
+  const dir = safe ? path2.join(base, safe) : base;
+  ensureDir(dir);
+  return dir;
 }
 function getLegacyDataDirs() {
   if (process.env.LEDGER_MEMORY_ISOLATE_LEGACY === "1") {
@@ -185,48 +211,114 @@ function normalizeSessionKey(conversationId, platform = null) {
   const p = String(platform).trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
   return p ? `${p}:${cid}` : cid;
 }
-function withFileLock(lockName, fn, { timeoutMs = 1500, staleMs = 15e3 } = {}) {
+var SLEEP_BUF = typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
+function sleepSyncSafe(ms) {
+  const clamped = Math.max(1, Math.min(200, Math.floor(ms)));
+  if (SLEEP_BUF && typeof Atomics?.wait === "function") {
+    Atomics.wait(SLEEP_BUF, 0, 0, clamped);
+    return;
+  }
+  const waitUntil = Date.now() + clamped;
+  while (Date.now() < waitUntil) {
+  }
+}
+function tryAcquireLockFile(lockPath, staleMs) {
+  try {
+    const fd = fs2.openSync(lockPath, "wx");
+    try {
+      fs2.writeSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }));
+    } finally {
+      fs2.closeSync(fd);
+    }
+    return { acquired: true, fatal: null };
+  } catch (err) {
+    if (err?.code !== "EEXIST") {
+      return { acquired: false, fatal: err };
+    }
+    try {
+      const stat = fs2.statSync(lockPath);
+      if (Date.now() - stat.mtimeMs > staleMs) {
+        fs2.unlinkSync(lockPath);
+      }
+    } catch {
+    }
+    return { acquired: false, fatal: null };
+  }
+}
+function releaseLockFile(lockPath) {
+  try {
+    fs2.unlinkSync(lockPath);
+  } catch {
+  }
+}
+function withFileLock(lockName, fn, { timeoutMs = 1500, staleMs = 15e3, failOpen = false } = {}) {
   const safeName = String(lockName || "global").replace(/[^a-zA-Z0-9_.-]/g, "_");
   const lockDir = path2.join(getLedgerMemoryHome(), ".locks");
   ensureDir(lockDir);
   const lockPath = path2.join(lockDir, `${safeName}.lock`);
   const deadline = Date.now() + timeoutMs;
   let acquired = false;
+  let fatalErr = null;
   while (Date.now() <= deadline) {
-    try {
-      const fd = fs2.openSync(lockPath, "wx");
-      try {
-        fs2.writeSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }));
-      } finally {
-        fs2.closeSync(fd);
-      }
+    const attempt = tryAcquireLockFile(lockPath, staleMs);
+    if (attempt.acquired) {
       acquired = true;
       break;
-    } catch (err) {
-      if (err?.code !== "EEXIST") break;
-      try {
-        const stat = fs2.statSync(lockPath);
-        if (Date.now() - stat.mtimeMs > staleMs) {
-          fs2.unlinkSync(lockPath);
-          continue;
-        }
-      } catch {
-        continue;
-      }
-      const waitUntil = Date.now() + 15;
-      while (Date.now() < waitUntil) {
-      }
     }
+    if (attempt.fatal) {
+      fatalErr = attempt.fatal;
+      break;
+    }
+    const jitter = 8 + Math.floor(Math.random() * 14);
+    sleepSyncSafe(jitter);
+  }
+  if (!acquired && !failOpen) {
+    const err = new Error(
+      fatalErr ? `\u6587\u4EF6\u9501 [${safeName}] \u83B7\u53D6\u5F02\u5E38\uFF1A${fatalErr.message}` : `\u6587\u4EF6\u9501 [${safeName}] \u83B7\u53D6\u8D85\u65F6\uFF08>${timeoutMs}ms\uFF09\uFF0C\u4E3A\u9632\u591A\u7AEF\u7ADE\u6001\u8986\u76D6\u5DF2\u4E2D\u6B62\u5199\u5165\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002`
+    );
+    err.code = "LOCK_TIMEOUT";
+    throw err;
   }
   try {
     return fn();
   } finally {
-    if (acquired) {
-      try {
-        fs2.unlinkSync(lockPath);
-      } catch {
-      }
+    if (acquired) releaseLockFile(lockPath);
+  }
+}
+async function withFileLockAsync(lockName, fn, { timeoutMs = 2e3, staleMs = 15e3, failOpen = false } = {}) {
+  const safeName = String(lockName || "global").replace(/[^a-zA-Z0-9_.-]/g, "_");
+  const lockDir = path2.join(getLedgerMemoryHome(), ".locks");
+  ensureDir(lockDir);
+  const lockPath = path2.join(lockDir, `${safeName}.lock`);
+  const deadline = Date.now() + timeoutMs;
+  let acquired = false;
+  let fatalErr = null;
+  let delay = 10;
+  while (Date.now() <= deadline) {
+    const attempt = tryAcquireLockFile(lockPath, staleMs);
+    if (attempt.acquired) {
+      acquired = true;
+      break;
     }
+    if (attempt.fatal) {
+      fatalErr = attempt.fatal;
+      break;
+    }
+    const jitter = Math.floor(Math.random() * 12);
+    await new Promise((resolve) => setTimeout(resolve, Math.min(delay + jitter, 80)));
+    delay = Math.min(delay * 2, 60);
+  }
+  if (!acquired && !failOpen) {
+    const err = new Error(
+      fatalErr ? `\u5F02\u6B65\u6587\u4EF6\u9501 [${safeName}] \u83B7\u53D6\u5F02\u5E38\uFF1A${fatalErr.message}` : `\u5F02\u6B65\u6587\u4EF6\u9501 [${safeName}] \u83B7\u53D6\u8D85\u65F6\uFF08>${timeoutMs}ms\uFF09\uFF0C\u4E3A\u9632\u591A\u7AEF\u7ADE\u6001\u8986\u76D6\u5DF2\u4E2D\u6B62\u5199\u5165\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002`
+    );
+    err.code = "LOCK_TIMEOUT";
+    throw err;
+  }
+  try {
+    return await fn();
+  } finally {
+    if (acquired) releaseLockFile(lockPath);
   }
 }
 function normalizePathKey(p) {
@@ -665,10 +757,13 @@ function refuseMemoryRoleCollision(memoryRoot, manifest, targetKind, targetAbs, 
     return { ok: false, status: 403, reason: "\u5B89\u5168\u62D2\u7EDD\uFF1A\u76EE\u6807\u8D85\u51FA\u8BB0\u5FC6\u76EE\u5F55\u8FB9\u754C\u3002" };
   }
   try {
-    if (fs6.existsSync(targetAbs) && fs6.lstatSync(targetAbs).isSymbolicLink()) {
+    if (fs6.lstatSync(targetAbs).isSymbolicLink()) {
       return { ok: false, status: 403, reason: "\u5B89\u5168\u62D2\u7EDD\uFF1A\u4E0D\u5141\u8BB8\u901A\u8FC7\u7B26\u53F7\u94FE\u63A5\u8BFB\u5199\u8BB0\u5FC6\u6587\u4EF6\u3002" };
     }
-  } catch {
+  } catch (err) {
+    if (err?.code !== "ENOENT") {
+      return { ok: false, status: 403, reason: `\u5B89\u5168\u62D2\u7EDD\uFF1A\u65E0\u6CD5\u6821\u9A8C\u76EE\u6807\u8DEF\u5F84\u7C7B\u578B\uFF08${err?.code || "ERR"}\uFF09\u3002` };
+    }
   }
   const targetKey = normalizePathKey(targetAbs);
   const targets = roleTargetsOf(memoryRoot, manifest);
@@ -697,7 +792,14 @@ function refuseMemoryRoleCollision(memoryRoot, manifest, targetKind, targetAbs, 
     }
   }
   const conventionalPrinciples = path6.join(memoryRoot, "PRINCIPLES.md");
-  if (targetKind !== "principles" && fs6.existsSync(conventionalPrinciples) && normalizePathKey(conventionalPrinciples) === targetKey) {
+  let principlesPresent = false;
+  try {
+    fs6.lstatSync(conventionalPrinciples);
+    principlesPresent = true;
+  } catch {
+    principlesPresent = false;
+  }
+  if (targetKind !== "principles" && (principlesPresent || writing) && normalizePathKey(conventionalPrinciples) === targetKey) {
     return { ok: false, status: 403, reason: "\u5B89\u5168\u62D2\u7EDD\uFF1A\u6839\u672C\u539F\u5219\u6587\u4EF6 PRINCIPLES.md \u4E0D\u80FD\u4F5C\u4E3A\u666E\u901A\u8BB0\u5FC6\u7F16\u8F91\u3002" };
   }
   if (writing && targetKind === "principles") {
@@ -705,6 +807,14 @@ function refuseMemoryRoleCollision(memoryRoot, manifest, targetKind, targetAbs, 
   }
   return { ok: true };
 }
+
+// packages/core/src/principle-guard.js
+import path10 from "node:path";
+
+// packages/core/src/project.js
+import fs8 from "node:fs";
+import path9 from "node:path";
+import os3 from "node:os";
 
 // packages/core/src/settings.js
 import path7 from "node:path";
@@ -1919,11 +2029,6 @@ function resolveEffectiveSettings(manifest = null, panelSettings = null, platfor
   }
   return normalizeSettings(effective, platform);
 }
-
-// packages/core/src/project.js
-import fs8 from "node:fs";
-import path9 from "node:path";
-import os3 from "node:os";
 
 // packages/core/src/logs-capsule.js
 import fs7 from "node:fs";
@@ -3637,9 +3742,169 @@ function migrateProjectLedger(projectRoot, { op = "v4", dryRun = true } = {}) {
   return { ok: false, error: `\u672A\u77E5\u8FC1\u79FB\u64CD\u4F5C op=${op}\uFF0C\u4EC5\u652F\u6301 "v4"\u3001"v3" \u6216 "split"\u3002` };
 }
 
+// packages/core/src/principle-guard.js
+var FILE_MUTATION_TOOL_RE = /(write|edit|replace|create|modify|save|delete|remove|rename|move|append|prepend|insert|upsert|patch_file)/i;
+var PATCH_TOOL_RE = /(apply_patch|apply_diff|patch)/i;
+var SHELL_TOOL_RE = /(^|_)(bash|sh|zsh|shell|run_command|exec|execute_command|terminal|powershell|pwsh|cmd)($|_)/i;
+var SHELL_MUTATION_OP_RE = /(>>?|<<|\btee\b|\bsed\s+-i\b|\bawk\b.*-i|\brm\b|\bdel\b|\berase\b|\bRemove-Item\b|\bSet-Content\b|\bAdd-Content\b|\bOut-File\b|\bmv\b|\bMove-Item\b|\bcp\b|\bCopy-Item\b|\btruncate\b|\bpython3?\b|\bnode\b|\bperl\b|\bruby\b)/i;
+function resolveProtectedTargets(projectRoot, cwd = "") {
+  const baseNames = /* @__PURE__ */ new Set(["PRINCIPLES.MD"]);
+  const absKeys = /* @__PURE__ */ new Set();
+  const root = projectRoot || cwd || "";
+  if (root) {
+    try {
+      const manifest = readManifest(root);
+      if (manifest) {
+        const paths = resolveProjectPaths(root, manifest);
+        if (paths?.principlesPath) {
+          absKeys.add(normalizePathKey(paths.principlesPath));
+          const bn = path10.basename(paths.principlesPath).toUpperCase();
+          if (bn) baseNames.add(bn);
+        }
+        if (manifest.principles) {
+          const bn = path10.basename(String(manifest.principles)).toUpperCase();
+          if (bn) baseNames.add(bn);
+        }
+      }
+    } catch {
+    }
+  }
+  return { baseNames, absKeys, root };
+}
+function matchesTargetPath(rawPath, targets) {
+  if (!rawPath || typeof rawPath !== "string") return null;
+  const cleaned = rawPath.trim().replace(/^["']|["']$/g, "");
+  if (!cleaned) return null;
+  const bn = path10.basename(cleaned.replace(/\\/g, "/")).toUpperCase();
+  if (targets.baseNames.has(bn)) return bn;
+  if (targets.root && targets.absKeys.size > 0) {
+    const resolved = path10.isAbsolute(cleaned) ? cleaned : path10.resolve(targets.root, cleaned);
+    if (targets.absKeys.has(normalizePathKey(resolved))) return bn || "PRINCIPLES.MD";
+  }
+  return null;
+}
+function collectCandidatePaths(args = {}) {
+  const list = [];
+  if (!args || typeof args !== "object") return list;
+  const singleKeys = [
+    "path",
+    "Path",
+    "filePath",
+    "file_path",
+    "TargetFile",
+    "targetFile",
+    "target_file",
+    "file",
+    "filename",
+    "destination",
+    "dest",
+    "target",
+    "old_path",
+    "new_path",
+    "from",
+    "to"
+  ];
+  for (const k of singleKeys) {
+    if (typeof args[k] === "string" && args[k].trim()) list.push(args[k]);
+  }
+  if (Array.isArray(args.paths)) {
+    for (const p of args.paths) {
+      if (typeof p === "string" && p.trim()) list.push(p);
+    }
+  }
+  if (Array.isArray(args.files)) {
+    for (const f of args.files) {
+      if (typeof f === "string" && f.trim()) list.push(f);
+      else if (f && typeof f === "object" && typeof (f.path || f.filePath) === "string") {
+        list.push(f.path || f.filePath);
+      }
+    }
+  }
+  return list;
+}
+function extractPatchTargets(args = {}) {
+  const texts = [];
+  for (const k of ["patch", "input", "diff", "content", "Patch", "patchText"]) {
+    if (typeof args?.[k] === "string" && args[k].trim()) texts.push(args[k]);
+  }
+  const found = [];
+  const headerRe = /^(?:\*{3}\s+(?:Update|Add|Delete)\s+File:\s*|\*{3}\s+Move\s+to:\s*|\+\+\+\s+(?:b\/)?|---\s+(?:a\/)?)(.+)$/gm;
+  for (const text of texts) {
+    let m;
+    while ((m = headerRe.exec(text)) !== null) {
+      const candidate = String(m[1] || "").trim().split(/\t/)[0];
+      if (candidate && candidate !== "/dev/null") found.push(candidate);
+    }
+  }
+  return found;
+}
+function extractShellCommand(args = {}) {
+  if (typeof args === "string") return args;
+  if (!args || typeof args !== "object") return "";
+  for (const k of ["command", "CommandLine", "cmd", "script", "input"]) {
+    if (typeof args[k] === "string" && args[k].trim()) return args[k];
+  }
+  if (Array.isArray(args.argv)) return args.argv.join(" ");
+  if (Array.isArray(args.args)) return args.args.join(" ");
+  return "";
+}
+function detectPrincipleMutation(projectRoot, toolName, args = {}, { cwd = "" } = {}) {
+  const tName = String(toolName || "").trim();
+  if (!tName) return { matched: false };
+  if (/^ledger_(propose_principle|principles_access|status|read|search|index|recall|log)$/i.test(tName)) {
+    return { matched: false };
+  }
+  const targets = resolveProtectedTargets(projectRoot, cwd);
+  if (PATCH_TOOL_RE.test(tName)) {
+    const patchPaths = [...collectCandidatePaths(args), ...extractPatchTargets(args)];
+    for (const p of patchPaths) {
+      const hit = matchesTargetPath(p, targets);
+      if (hit) {
+        return {
+          matched: true,
+          channel: "patch",
+          targetName: hit,
+          reason: `\u68C0\u6D4B\u5230\u901A\u8FC7\u8865\u4E01\u5DE5\u5177\uFF08${tName}\uFF09\u5C1D\u8BD5\u4FEE\u6539\u6839\u672C\u539F\u5219\u6587\u4EF6\uFF08${hit}\uFF09\uFF0C\u8BF7\u6539\u7528 ledger_propose_principle \u63D0\u8BAE\u6216\u5148\u901A\u8FC7 ledger_principles_access \u7533\u8BF7\u6388\u6743\u3002`
+        };
+      }
+    }
+  }
+  if (SHELL_TOOL_RE.test(tName)) {
+    const cmdText = extractShellCommand(args);
+    if (cmdText && SHELL_MUTATION_OP_RE.test(cmdText)) {
+      const upperCmd = cmdText.toUpperCase();
+      for (const bn of targets.baseNames) {
+        if (upperCmd.includes(bn)) {
+          return {
+            matched: true,
+            channel: "shell",
+            targetName: bn,
+            reason: `\u68C0\u6D4B\u5230\u901A\u8FC7\u7EC8\u7AEF\u547D\u4EE4\uFF08${tName}\uFF09\u5C1D\u8BD5\u6539\u5199\u6839\u672C\u539F\u5219\u6587\u4EF6\uFF08${bn}\uFF09\uFF0C\u8BF7\u6539\u7528 ledger_propose_principle \u63D0\u8BAE\u6216\u5148\u901A\u8FC7 ledger_principles_access \u7533\u8BF7\u6388\u6743\u3002`
+          };
+        }
+      }
+    }
+    return { matched: false };
+  }
+  if (FILE_MUTATION_TOOL_RE.test(tName)) {
+    for (const p of collectCandidatePaths(args)) {
+      const hit = matchesTargetPath(p, targets);
+      if (hit) {
+        return {
+          matched: true,
+          channel: "file",
+          targetName: hit,
+          reason: `\u68C0\u6D4B\u5230\u5C1D\u8BD5\u76F4\u63A5\u4FEE\u6539\u6839\u672C\u539F\u5219\u6587\u4EF6\uFF08${hit}\uFF09\uFF0C\u8BF7\u6539\u7528 ledger_propose_principle \u63D0\u8BAE\u6216\u5148\u901A\u8FC7 ledger_principles_access \u7533\u8BF7\u9650\u65F6\u6388\u6743\u3002`
+        };
+      }
+    }
+  }
+  return { matched: false };
+}
+
 // packages/core/src/cards.js
 import fs9 from "node:fs";
-import path10 from "node:path";
+import path11 from "node:path";
 var SAFE_CARD_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 function isSafeCardKey(key) {
   return typeof key === "string" && SAFE_CARD_KEY_RE.test(key) && !key.includes("..");
@@ -3695,9 +3960,9 @@ function validateCardFields(fields) {
 }
 function getCardDir(projectRoot, manifest, kind) {
   const paths = resolveProjectPaths(projectRoot, manifest);
-  if (kind === "decisions") return paths.decisionsDir || path10.join(paths.memoryRoot, "decisions");
-  if (kind === "goals") return paths.goalsDir || path10.join(paths.memoryRoot, "goals");
-  if (kind === "lessons") return paths.lessonsDir || path10.join(paths.memoryRoot, "lessons");
+  if (kind === "decisions") return paths.decisionsDir || path11.join(paths.memoryRoot, "decisions");
+  if (kind === "goals") return paths.goalsDir || path11.join(paths.memoryRoot, "goals");
+  if (kind === "lessons") return paths.lessonsDir || path11.join(paths.memoryRoot, "lessons");
   throw new Error(`\u4E0D\u652F\u6301\u7684\u5361\u7247\u7C7B\u578B: ${kind}`);
 }
 var GOAL_STATUS_LABEL = {
@@ -3869,7 +4134,7 @@ function listCards(projectRoot, kind) {
   const cards = [];
   for (const ent of entries) {
     const key = ent.name.replace(/\.md$/i, "");
-    const absPath = path10.join(dir, ent.name);
+    const absPath = path11.join(dir, ent.name);
     const raw = readTextSafe(absPath) || "";
     const stat = fs9.statSync(absPath);
     const parsed = parseCardContent(raw, key);
@@ -3892,7 +4157,7 @@ function readCard(projectRoot, kind, key) {
   if (!manifest) throw new Error("\u9879\u76EE\u5C1A\u672A\u521D\u59CB\u5316\u53F0\u8D26\u3002");
   const paths = resolveProjectPaths(projectRoot, manifest);
   const dir = getCardDir(projectRoot, manifest, kind);
-  let filePath = path10.join(dir, `${key}.md`);
+  let filePath = path11.join(dir, `${key}.md`);
   if (!isUnderReal(dir, filePath)) throw new Error("\u5B89\u5168\u62D2\u7EDD\uFF1A\u5361\u7247\u8DEF\u5F84\u8D8A\u754C\u3002");
   let relocated = false;
   let actualRelPath = null;
@@ -3949,7 +4214,7 @@ function writeCard(projectRoot, kind, key, payload = {}) {
   const paths = resolveProjectPaths(projectRoot, manifest);
   const dir = getCardDir(projectRoot, manifest, kind);
   ensureDir(dir);
-  const filePath = path10.join(dir, `${finalKey}.md`);
+  const filePath = path11.join(dir, `${finalKey}.md`);
   if (!isUnderReal(dir, filePath)) throw new Error("\u5B89\u5168\u62D2\u7EDD\uFF1A\u5361\u7247\u8DEF\u5F84\u8D8A\u754C\u3002");
   const guard = refuseMemoryRoleCollision(paths.memoryRoot, manifest, kind, filePath, { writing: true });
   if (!guard.ok) return { ok: false, error: guard.reason };
@@ -4069,21 +4334,21 @@ function buildCardIndex(projectRoot, kind = "decisions", { modelScores = {}, wri
   if (writeCache) {
     const dir = getCardDir(projectRoot, manifest, kind);
     ensureDir(dir);
-    writeFileAtomic(path10.join(dir, "_INDEX.md"), markdown);
+    writeFileAtomic(path11.join(dir, "_INDEX.md"), markdown);
   }
   return { ok: true, kind, count: ranked.length, items: ranked, markdown };
 }
 
 // packages/core/src/ledger.js
 import fs10 from "node:fs";
-import path11 from "node:path";
+import path12 from "node:path";
 import crypto3 from "node:crypto";
 var PRESERVE_HEADING = "## \u5176\u4ED6\u4F1A\u8BDD\u7684\u8FDB\u5C55\uFF08\u81EA\u52A8\u4FDD\u7559\uFF0C\u672A\u5408\u5E76\uFF09";
 function principleStatePath() {
-  return path11.join(getPluginDataDir(), "principles-auth.json");
+  return path12.join(getPluginDataDir(), "principles-auth.json");
 }
 function triageStatePath() {
-  return path11.join(getPluginDataDir(), "triage-state.json");
+  return path12.join(getPluginDataDir(), "triage-state.json");
 }
 function assertRoleSafe(memoryRoot, manifest, role, absPath, { writing = false } = {}) {
   const check = refuseMemoryRoleCollision(memoryRoot, manifest, role, absPath, { writing });
@@ -4427,11 +4692,11 @@ function archiveActiveEntries(projectRoot, {
     return { ok: false, error: segCheck.why };
   }
   const subdir = getArchiveSubdir(/* @__PURE__ */ new Date(), manifest.archiveWeekMode || "month");
-  const targetDir = path11.join(paths.archiveDir, subdir);
+  const targetDir = path12.join(paths.archiveDir, subdir);
   ensureDir(targetDir);
   const now = formatLocalTime(/* @__PURE__ */ new Date(), true);
   const fileName = `${now.slice(0, 10)}-archive.md`;
-  const archiveFile = path11.join(targetDir, fileName);
+  const archiveFile = path12.join(targetDir, fileName);
   const prevArchive = stripFingerprints(readTextSafe(archiveFile) || `# \u53F0\u8D26\u5F52\u6863 \xB7 ${subdir}
 `).trimEnd();
   const block = `
@@ -4464,7 +4729,7 @@ ${String(entriesText || "").trim()}
   });
   return {
     ok: true,
-    archivePath: path11.relative(projectRoot, archiveFile).replace(/\\/g, "/"),
+    archivePath: path12.relative(projectRoot, archiveFile).replace(/\\/g, "/"),
     verifiedSegment: segCheck.ok,
     segmentRange: segCheck.ok ? { startLine: segCheck.startLine, endLine: segCheck.endLine } : null,
     rewrittenLineCount: rewrittenLines.length,
@@ -4476,10 +4741,10 @@ function writeProblemNote(projectRoot, { title, symptom, rootCause, conclusion, 
   const now = formatLocalTime(/* @__PURE__ */ new Date(), true);
   const safeTitle = String(title || "\u95EE\u9898\u8BB0\u5F55").replace(/[\\/:*?"<>|]/g, "-").slice(0, 40);
   const manifest = readManifest(projectRoot);
-  const baseDir = manifest ? path11.join(resolveProjectPaths(projectRoot, manifest).memoryRoot, "_notes") : path11.join(projectRoot, "_ledger-notes");
+  const baseDir = manifest ? path12.join(resolveProjectPaths(projectRoot, manifest).memoryRoot, "_notes") : path12.join(projectRoot, "_ledger-notes");
   ensureDir(baseDir);
   const fileName = `${now.slice(0, 10)}-${now.slice(11, 16).replace(":", "")}-${safeTitle}.md`;
-  const filePath = path11.join(baseDir, fileName);
+  const filePath = path12.join(baseDir, fileName);
   const md = [
     `# \u95EE\u9898\u8BB0\u5F55 \xB7 ${title || "\u672A\u547D\u540D\u95EE\u9898"}`,
     `- **\u65F6\u95F4**\uFF1A${now}`,
@@ -4498,7 +4763,7 @@ function writeProblemNote(projectRoot, { title, symptom, rootCause, conclusion, 
     ""
   ].join("\n");
   writeFileAtomic(filePath, md);
-  return { ok: true, filePath: path11.relative(projectRoot, filePath).replace(/\\/g, "/"), absPath: filePath };
+  return { ok: true, filePath: path12.relative(projectRoot, filePath).replace(/\\/g, "/"), absPath: filePath };
 }
 function writeHandoff(projectRoot, { title = "\u4F1A\u8BDD\u4EA4\u63A5\u5355", summary, completed = [], pending = [], risks = [], nextSteps = [], conversationId = "unknown" }) {
   const manifest = readManifest(projectRoot);
@@ -4509,7 +4774,7 @@ function writeHandoff(projectRoot, { title = "\u4F1A\u8BDD\u4EA4\u63A5\u5355", s
   const now = formatLocalTime(/* @__PURE__ */ new Date(), true);
   const safeTitle = String(title).replace(/[\\/:*?"<>|]/g, "-").slice(0, 40);
   const fileName = `${now.slice(0, 10)}-${now.slice(11, 16).replace(":", "")}-${safeTitle}.md`;
-  const filePath = path11.join(paths.handoffDir, fileName);
+  const filePath = path12.join(paths.handoffDir, fileName);
   const fmtList = (arr) => Array.isArray(arr) && arr.length > 0 ? arr.map((x) => `- ${x}`).join("\n") : "- \uFF08\u65E0\uFF09";
   const md = [
     `# ${title}`,
@@ -4539,7 +4804,7 @@ function writeHandoff(projectRoot, { title = "\u4F1A\u8BDD\u4EA4\u63A5\u5355", s
   return {
     ok: true,
     fileName,
-    relPath: path11.relative(projectRoot, filePath).replace(/\\/g, "/"),
+    relPath: path12.relative(projectRoot, filePath).replace(/\\/g, "/"),
     absPath: filePath
   };
 }
@@ -4551,10 +4816,10 @@ function getLatestHandoff(projectRoot) {
   const files = fs10.readdirSync(paths.handoffDir).filter((f) => f.endsWith(".md")).sort().reverse();
   if (files.length === 0) return null;
   const fileName = files[0];
-  const absPath = path11.join(paths.handoffDir, fileName);
+  const absPath = path12.join(paths.handoffDir, fileName);
   return {
     fileName,
-    relPath: path11.relative(projectRoot, absPath).replace(/\\/g, "/"),
+    relPath: path12.relative(projectRoot, absPath).replace(/\\/g, "/"),
     absPath,
     preview: stripFingerprints(readTextSafe(absPath) || "").slice(0, 400)
   };
@@ -4596,11 +4861,11 @@ function archiveRemovedKeepsToStash(projectRoot, manifest, paths, settings, conv
   }
   try {
     const subdir = getArchiveSubdir(/* @__PURE__ */ new Date(), manifest.archiveWeekMode || "month");
-    const targetDir = path11.join(paths.stashDir, subdir);
+    const targetDir = path12.join(paths.stashDir, subdir);
     ensureDir(targetDir);
     const now = formatLocalTime(/* @__PURE__ */ new Date(), true);
     const fileName = `${now.slice(0, 10)}-expired-keep-stash.md`;
-    const filePath = path11.join(targetDir, fileName);
+    const filePath = path12.join(targetDir, fileName);
     const prev = stripFingerprints(readTextSafe(filePath) || `# \u9000\u573A/\u8870\u51CF\u5206\u6D41\u7559\u5B58\uFF08\u53EF\u968F\u65F6\u6062\u590D\uFF09
 `).trimEnd();
     const block = [
@@ -4620,7 +4885,7 @@ function archiveRemovedKeepsToStash(projectRoot, manifest, paths, settings, conv
       action: "triage_keep_archived",
       summary: `${reasonLabel}\uFF1A\u5C06 ${removedItems.length} \u6761 keep \u5F52\u6863\u81F3 _stash/${subdir}/${fileName}\uFF08\u53EF\u5B8C\u6574\u6062\u590D\uFF09`
     });
-    return path11.relative(projectRoot, filePath).replace(/\\/g, "/");
+    return path12.relative(projectRoot, filePath).replace(/\\/g, "/");
   } catch {
     return null;
   }
@@ -4691,11 +4956,11 @@ function executeTriage(projectRoot, { keep = [], longKeep = [], done = [], stash
   const stashedFiles = [];
   if (stashArr.length > 0) {
     const subdir = getArchiveSubdir(/* @__PURE__ */ new Date(), manifest.archiveWeekMode || "month");
-    const targetDir = path11.join(paths.stashDir, subdir);
+    const targetDir = path12.join(paths.stashDir, subdir);
     ensureDir(targetDir);
     const now = formatLocalTime(/* @__PURE__ */ new Date(), true);
     const fileName = `${now.slice(0, 10)}-${now.slice(11, 19).replace(/:/g, "")}-stash.md`;
-    const filePath = path11.join(targetDir, fileName);
+    const filePath = path12.join(targetDir, fileName);
     const lines = [
       `# \u5206\u6D41\u6C89\u6DC0\uFF08stash\uFF09 \xB7 ${now}`,
       `- **\u4F1A\u8BDD**\uFF1A${conversationId}`,
@@ -4711,7 +4976,7 @@ ${item.content || JSON.stringify(item)}
     const md = lines.join("\n");
     const finalRaw = settings.autoStampFingerprint && manifest.projectId ? stampFingerprint(md, { kind: "stash", project: manifest.projectId, key: `${subdir}/${fileName}`, brand: fingerprintBrandOf(manifest) }) : md;
     writeFileAtomic(filePath, finalRaw);
-    stashedFiles.push(path11.relative(projectRoot, filePath).replace(/\\/g, "/"));
+    stashedFiles.push(path12.relative(projectRoot, filePath).replace(/\\/g, "/"));
   }
   const state = readJsonSafe(triageStatePath(), {});
   const prevRaw = Array.isArray(state[conversationId]?.keep) ? state[conversationId].keep : [];
@@ -4822,26 +5087,37 @@ function loadPrincipleState() {
 function savePrincipleState(state) {
   writeJsonAtomic(principleStatePath(), state);
 }
-function proposePrinciple(projectRoot, { title, content, rationale = "", conversationId = "unknown" }) {
-  const state = loadPrincipleState();
-  const id = `P-${Date.now().toString(36)}-${crypto3.randomBytes(2).toString("hex")}`;
-  const proposal = {
-    id,
-    projectRoot,
-    title: String(title || "\u672A\u547D\u540D\u539F\u5219").trim(),
-    content: String(content || "").trim(),
-    rationale: String(rationale || "").trim(),
-    conversationId,
-    status: "pending",
-    createdAt: formatLocalTime(/* @__PURE__ */ new Date(), true)
-  };
-  state.proposals.unshift(proposal);
-  savePrincipleState(state);
-  return {
-    ok: true,
-    proposal,
-    notice: "\u539F\u5219\u63D0\u6848\u5DF2\u8FDB\u5165\u5F85\u5BA1\u6279\u961F\u5217\u3002\u6839\u672C\u539F\u5219\u4EC5\u9650\u4F7F\u7528\u8005\u672C\u4EBA\u5728\u300C\u53F0\u8D26\u5DE5\u4F5C\u53F0 \u2192 \u539F\u5219\u5BA1\u6279\u300D\u4E2D\u70B9\u51FB\u6279\u51C6\uFF0C\u6A21\u578B\u65E0\u6CD5\u81EA\u884C\u751F\u6548\u3002"
-  };
+function proposePrinciple(projectRoot, { title, content, rationale = "", conversationId = "unknown" } = {}) {
+  const cleanContent = String(content || "").trim();
+  const cleanTitle = String(title || "").trim();
+  const cleanRationale = String(rationale || "").trim();
+  if (!cleanContent) {
+    return {
+      ok: false,
+      error: "\u53C2\u6570\u6821\u9A8C\u5931\u8D25\uFF1A\u539F\u5219\u63D0\u8BAE\u6B63\u6587\uFF08content\uFF09\u4E0D\u80FD\u4E3A\u7A7A\uFF0C\u8BF7\u63D0\u4F9B\u5177\u4F53\u7684\u539F\u5219\u6761\u6B3E\u5185\u5BB9\uFF08title + content\uFF09\u3002"
+    };
+  }
+  return withFileLock("principles-state", () => {
+    const state = loadPrincipleState();
+    const id = `P-${Date.now().toString(36)}-${crypto3.randomBytes(2).toString("hex")}`;
+    const proposal = {
+      id,
+      projectRoot,
+      title: cleanTitle || "\u672A\u547D\u540D\u539F\u5219",
+      content: cleanContent,
+      rationale: cleanRationale,
+      conversationId,
+      status: "pending",
+      createdAt: formatLocalTime(/* @__PURE__ */ new Date(), true)
+    };
+    state.proposals.unshift(proposal);
+    savePrincipleState(state);
+    return {
+      ok: true,
+      proposal,
+      notice: "\u539F\u5219\u63D0\u6848\u5DF2\u8FDB\u5165\u5F85\u5BA1\u6279\u961F\u5217\u3002\u8BF7\u4F7F\u7528\u8005\u5728\u5DE5\u4F5C\u53F0\u300C\u539F\u5219\u5BA1\u6279\u300D\u4E2D\u70B9\u51FB\u6279\u51C6\uFF0C\u6216\u5148\u901A\u8FC7 ledger_principles_access \u7533\u8BF7\u9650\u65F6\u76F4\u5199\u6388\u6743\u540E\u518D\u5199\u5165\u3002"
+    };
+  });
 }
 function listPrincipleProposals(projectRoot = null) {
   const state = loadPrincipleState();
@@ -4943,7 +5219,7 @@ function writePrinciplesWithAuth(projectRoot, { content, conversationId = "unkno
 
 // packages/core/src/extensions.js
 import fs11 from "node:fs";
-import path12 from "node:path";
+import path13 from "node:path";
 var EXTENSION_MODES = /* @__PURE__ */ new Set([
   "decisions",
   "active",
@@ -4956,7 +5232,7 @@ var CARD_MODES = /* @__PURE__ */ new Set(["decisions", "goals", "lessons"]);
 var SAFE_EXT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,48}$/i;
 function registryPath(projectRoot, manifest) {
   const paths = resolveProjectPaths(projectRoot, manifest);
-  return path12.join(paths.extensionsDir, "registry.json");
+  return path13.join(paths.extensionsDir, "registry.json");
 }
 function singleFileNameOf(mode) {
   if (mode === "active") return "LEDGER.md";
@@ -5027,16 +5303,16 @@ function registerExtension(projectRoot, { id, name, mode = "plain", description 
   if (list.length >= settings.extensionMaxCount) {
     throw new Error(`\u5DF2\u8FBE\u5230\u5355\u9879\u76EE\u6269\u5C55\u8BB0\u5FC6\u6570\u91CF\u4E0A\u9650\uFF08${settings.extensionMaxCount}\uFF09\u3002`);
   }
-  const extDir = path12.join(paths.extensionsDir, cleanId);
+  const extDir = path13.join(paths.extensionsDir, cleanId);
   if (!isUnderReal(paths.extensionsDir, extDir)) throw new Error("\u5B89\u5168\u62D2\u7EDD\uFF1A\u6269\u5C55\u8DEF\u5F84\u8D8A\u754C\u3002");
   ensureDir(extDir);
   const now = formatLocalTime(/* @__PURE__ */ new Date(), false);
   const isCard = CARD_MODES.has(mode);
   if (isCard) {
-    ensureDir(path12.join(extDir, "cards"));
+    ensureDir(path13.join(extDir, "cards"));
   } else {
     const fn = singleFileNameOf(mode);
-    const fp = path12.join(extDir, fn);
+    const fp = path13.join(extDir, fn);
     if (!fs11.existsSync(fp)) {
       const initContent = `# ${name || cleanId}\uFF08\u6269\u5C55\u8BB0\u5FC6 \xB7 ${mode}\uFF09
 
@@ -5068,9 +5344,9 @@ function readExtension(projectRoot, { id, key = null }) {
   const ext = list.find((x) => x.id === id);
   if (!ext) throw new Error(`\u672A\u627E\u5230\u6269\u5C55\u8BB0\u5FC6: ${id}`);
   const paths = resolveProjectPaths(projectRoot, manifest);
-  const extDir = path12.join(paths.extensionsDir, ext.id);
+  const extDir = path13.join(paths.extensionsDir, ext.id);
   if (ext.isCard) {
-    const cardsDir = path12.join(extDir, "cards");
+    const cardsDir = path13.join(extDir, "cards");
     if (!key) {
       const files = fs11.existsSync(cardsDir) ? fs11.readdirSync(cardsDir).filter((f) => f.endsWith(".md") && f.toUpperCase() !== "INDEX.MD").sort() : [];
       return {
@@ -5080,7 +5356,7 @@ function readExtension(projectRoot, { id, key = null }) {
       };
     }
     if (!isSafeCardKey(key)) throw new Error(`\u975E\u6CD5\u5361\u7247\u7F16\u53F7: ${key}`);
-    const filePath2 = path12.join(cardsDir, `${key}.md`);
+    const filePath2 = path13.join(cardsDir, `${key}.md`);
     if (!isUnderReal(cardsDir, filePath2)) throw new Error("\u5B89\u5168\u62D2\u7EDD\uFF1A\u5361\u7247\u8DEF\u5F84\u8D8A\u754C\u3002");
     const raw2 = readTextSafe(filePath2);
     if (raw2 === null) return { ok: false, error: `\u672A\u627E\u5230\u5361\u7247 ${key}` };
@@ -5093,7 +5369,7 @@ function readExtension(projectRoot, { id, key = null }) {
     };
   }
   const fn = singleFileNameOf(ext.mode);
-  const filePath = path12.join(extDir, fn);
+  const filePath = path13.join(extDir, fn);
   const raw = readTextSafe(filePath) || "";
   return {
     ok: true,
@@ -5111,13 +5387,13 @@ function writeExtension(projectRoot, { id, key = null, content = "", mode = "app
   const ext = list.find((x) => x.id === id);
   if (!ext) throw new Error(`\u672A\u627E\u5230\u6269\u5C55\u8BB0\u5FC6: ${id}`);
   const paths = resolveProjectPaths(projectRoot, manifest);
-  const extDir = path12.join(paths.extensionsDir, ext.id);
+  const extDir = path13.join(paths.extensionsDir, ext.id);
   const now = formatLocalTime(/* @__PURE__ */ new Date(), false);
   if (ext.isCard) {
     if (!key || !isSafeCardKey(key)) throw new Error(`\u5361\u7247\u578B\u6269\u5C55\u8BB0\u5FC6\u5FC5\u987B\u63D0\u4F9B\u5408\u6CD5 key: ${key}`);
-    const cardsDir = path12.join(extDir, "cards");
+    const cardsDir = path13.join(extDir, "cards");
     ensureDir(cardsDir);
-    const filePath2 = path12.join(cardsDir, `${key}.md`);
+    const filePath2 = path13.join(cardsDir, `${key}.md`);
     if (!isUnderReal(cardsDir, filePath2)) throw new Error("\u5B89\u5168\u62D2\u7EDD\uFF1A\u8DEF\u5F84\u8D8A\u754C\u3002");
     const clean = String(content).trim() + "\n";
     const fpKey2 = `extensions/${ext.id}/cards/${key}.md`;
@@ -5128,7 +5404,7 @@ function writeExtension(projectRoot, { id, key = null, content = "", mode = "app
     return { ok: true, id: ext.id, key, etag: computeEtag(finalRaw2) };
   }
   const fn = singleFileNameOf(ext.mode);
-  const filePath = path12.join(extDir, fn);
+  const filePath = path13.join(extDir, fn);
   const prevClean = stripFingerprints(readTextSafe(filePath) || "").trimEnd();
   let nextClean;
   if (ext.mode === "journal" || mode === "append") {
@@ -5156,7 +5432,7 @@ function removeExtension(projectRoot, id, { deleteFiles = false } = {}) {
   writeRegistryDshFormat(regPath, next);
   if (deleteFiles) {
     const paths = resolveProjectPaths(projectRoot, manifest);
-    const extDir = path12.join(paths.extensionsDir, id);
+    const extDir = path13.join(paths.extensionsDir, id);
     if (isUnderReal(paths.extensionsDir, extDir) && fs11.existsSync(extDir)) {
       fs11.rmSync(extDir, { recursive: true, force: true });
     }
@@ -5166,7 +5442,7 @@ function removeExtension(projectRoot, id, { deleteFiles = false } = {}) {
 
 // packages/core/src/search.js
 import fs12 from "node:fs";
-import path13 from "node:path";
+import path14 from "node:path";
 function tokenizeQuery(query) {
   const raw = String(query || "").trim().toLowerCase();
   if (!raw) return [];
@@ -5226,7 +5502,7 @@ function collectMarkdownFiles(dir, maxFiles = 200) {
     }
     for (const ent of entries) {
       if (out.length >= maxFiles) return;
-      const full = path13.join(d, ent.name);
+      const full = path14.join(d, ent.name);
       if (ent.isDirectory()) walk(full);
       else if (ent.isFile() && ent.name.endsWith(".md")) out.push(full);
     }
@@ -5292,7 +5568,7 @@ function searchMemory(projectRoot, {
   for (const [kind, dir] of extraDirs) {
     if (!scopeSet.has(kind)) continue;
     for (const file of collectMarkdownFiles(dir)) {
-      const rel = path13.relative(dir, file).replace(/\\/g, "/");
+      const rel = path14.relative(dir, file).replace(/\\/g, "/");
       const clean = stripFingerprints(readTextSafe(file) || "");
       const scored = scoreDocument(rel, clean, tokens, false);
       if (scored) {
@@ -5309,9 +5585,9 @@ function searchMemory(projectRoot, {
   }
   if (scopeSet.has("extensions")) {
     for (const ext of listExtensions(projectRoot)) {
-      const extDir = path13.join(paths.extensionsDir, ext.id);
+      const extDir = path14.join(paths.extensionsDir, ext.id);
       for (const file of collectMarkdownFiles(extDir)) {
-        const rel = path13.relative(extDir, file).replace(/\\/g, "/");
+        const rel = path14.relative(extDir, file).replace(/\\/g, "/");
         const clean = stripFingerprints(readTextSafe(file) || "");
         const scored = scoreDocument(`${ext.id} ${ext.name} ${rel}`, clean, tokens, false);
         if (scored) {
@@ -5345,7 +5621,7 @@ function searchMemory(projectRoot, {
 
 // packages/core/src/file-anchor.js
 import fs13 from "node:fs";
-import path14 from "node:path";
+import path15 from "node:path";
 var FILE_ANCHOR_WEIGHTS = {
   firsthand: 3,
   recency: 2,
@@ -5426,7 +5702,7 @@ function scanMemorySurface(projectRoot) {
     { area: "extensions", dir: paths.extensionsDir },
     { area: "stash", dir: paths.stashDir },
     { area: "archive", dir: paths.archiveDir },
-    { area: "docs", dir: path14.join(paths.projectRoot, "docs") }
+    { area: "docs", dir: path15.join(paths.projectRoot, "docs") }
   ].filter((r) => r.dir && fs13.existsSync(r.dir));
   const files = [];
   function walk(dir, area, depth = 0) {
@@ -5440,7 +5716,7 @@ function scanMemorySurface(projectRoot) {
     for (const ent of entries) {
       if (files.length >= MAX_SCAN_FILES) break;
       if (ent.name.startsWith(".") || ent.name === "node_modules") continue;
-      const full = path14.join(dir, ent.name);
+      const full = path15.join(dir, ent.name);
       if (ent.isDirectory()) {
         walk(full, area, depth + 1);
       } else if (ent.isFile() && /\.(md|txt)$/i.test(ent.name) && !ent.name.startsWith("_INDEX") && ent.name.toUpperCase() !== "INDEX.MD") {
@@ -5448,7 +5724,7 @@ function scanMemorySurface(projectRoot) {
           const stat = fs13.statSync(full);
           if (stat.size > 2 * 1024 * 1024) continue;
           const text = readTextSafe(full) || "";
-          const relPath = path14.relative(paths.projectRoot, full).replace(/\\/g, "/");
+          const relPath = path15.relative(paths.projectRoot, full).replace(/\\/g, "/");
           files.push({
             area,
             name: ent.name,
@@ -5494,7 +5770,7 @@ function anchorFiles(projectRoot, { focusFiles = [], limit = 12 } = {}) {
   for (const dk of dimKeys) {
     rankMap[dk] = ranksOf(rawDims.map((d) => d[dk]));
   }
-  const focusNames = (focusFiles || []).map((f) => path14.basename(String(f || "")).toLowerCase()).filter(Boolean);
+  const focusNames = (focusFiles || []).map((f) => path15.basename(String(f || "")).toLowerCase()).filter(Boolean);
   const ranked = items.map((f, idx) => {
     let weightedSum = 0;
     let weightTotal = 0;
@@ -5898,13 +6174,13 @@ function detectStaleLedgerBanners(activeContent, { latestActivityMs = 0, nowMs =
 
 // packages/core/src/compactor.js
 import fs15 from "node:fs";
-import path15 from "node:path";
+import path16 from "node:path";
 var CAPSULE_DIR_NAME = "capsules";
 function shadowedStorePath() {
-  return path15.join(getPluginDataDir(), "shadowed.json");
+  return path16.join(getPluginDataDir(), "shadowed.json");
 }
 function cycleStorePath() {
-  return path15.join(getPluginDataDir(), "compaction-cycles.json");
+  return path16.join(getPluginDataDir(), "compaction-cycles.json");
 }
 function capsuleDirRel(manifest, now = /* @__PURE__ */ new Date()) {
   if (!manifest) return null;
@@ -5999,7 +6275,7 @@ function persistCapsuleArtifact(projectRoot, conversationId, {
   const settings = resolveEffectiveSettings(manifest);
   const dirRel = capsuleDirRel(manifest, now);
   if (!dirRel) return { ok: false, skipped: "no_log_dir" };
-  const absDir = path15.join(paths.memoryRoot, dirRel);
+  const absDir = path16.join(paths.memoryRoot, dirRel);
   if (!isUnderReal(paths.memoryRoot, absDir)) {
     throw new Error(`\u5B89\u5168\u62D2\u7EDD\uFF1A\u80F6\u56CA\u843D\u76D8\u76EE\u5F55\u8D8A\u754C (${dirRel})`);
   }
@@ -6008,9 +6284,9 @@ function persistCapsuleArtifact(projectRoot, conversationId, {
   const stampFile = timeStr.replace(/[: ]/g, "-").replace(/-(\d{2})-(\d{2})-(\d{2})$/, "-$1$2$3");
   const shortSid = String(conversationId || "local").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 8) || "local";
   const fileName = `${stampFile}-${shortSid}.md`;
-  const absPath = path15.join(absDir, fileName);
+  const absPath = path16.join(absDir, fileName);
   const capRelInMem = `${dirRel}/${fileName}`;
-  const capRelFromProj = path15.relative(paths.projectRoot, absPath).replace(/\\/g, "/");
+  const capRelFromProj = path16.relative(paths.projectRoot, absPath).replace(/\\/g, "/");
   const cap = loadCapsule(conversationId);
   const keeps = getTriageKeep(conversationId);
   const handoff = getLatestHandoff(projectRoot);
@@ -6279,7 +6555,7 @@ function runHighFidelityCompaction({
   });
   const capsulePreview = renderCapsuleText(cid, settings);
   const compactFocusBrief = [
-    `\u8BF7\u4FDD\u7559\u5F53\u524D\u9879\u76EE\uFF08${projectRoot ? path15.basename(projectRoot) : "\u672A\u9501\u5B9A"}\uFF09\u7684\u6838\u5FC3\u72B6\u6001\u4E0E\u4EE5\u4E0B\u7EA6\u675F\uFF1A`,
+    `\u8BF7\u4FDD\u7559\u5F53\u524D\u9879\u76EE\uFF08${projectRoot ? path16.basename(projectRoot) : "\u672A\u9501\u5B9A"}\uFF09\u7684\u6838\u5FC3\u72B6\u6001\u4E0E\u4EE5\u4E0B\u7EA6\u675F\uFF1A`,
     ...keeps.length > 0 ? keeps.slice(0, 8).map((k) => `- ${k}`) : ["- \u4FDD\u7559\u672A\u5B8C\u6210\u7684\u4EFB\u52A1\u5217\u8868\u3001\u5173\u952E\u6587\u4EF6\u8DEF\u5F84\u4E0E\u7528\u6237\u65E2\u5B9A\u7EA6\u675F"],
     capsuleArtifact.ok ? `- \u538B\u7F29\u524D\u9010\u5B57\u539F\u4EF6\u5DF2\u843D\u76D8\uFF1A${capsuleArtifact.capRelFromProj}` : ""
   ].filter(Boolean).join("\n");
@@ -6301,14 +6577,14 @@ function runHighFidelityCompaction({
 
 // packages/core/src/external-compactor.js
 import fs17 from "node:fs";
-import path18 from "node:path";
+import path19 from "node:path";
 
 // packages/core/src/injection.js
-import path17 from "node:path";
+import path18 from "node:path";
 
 // packages/core/src/capabilities.js
 import fs16 from "node:fs";
-import path16 from "node:path";
+import path17 from "node:path";
 var PLUGIN_VERSION = CORE_VERSION;
 var CAPABILITY_ITEMS = [
   "active",
@@ -6335,7 +6611,7 @@ var CAPABILITY_ITEMS = [
   "daemon-multi-agent"
 ];
 function capabilitiesFilePath() {
-  return path16.join(getPluginDataDir(), "capabilities.json");
+  return path17.join(getPluginDataDir(), "capabilities.json");
 }
 function writeCapabilityManifest({ toolCount = 23, settingCount = 0, plugin = "ledger-memory" } = {}) {
   const filePath = capabilitiesFilePath();
@@ -6388,7 +6664,7 @@ function renderUnenabledCapabilitiesAndUpgrade(projectRoot, manifest) {
   if (!paths.lessonsDir || !fs16.existsSync(paths.lessonsDir)) {
     unenabled.push("\u7ECF\u9A8C\u6559\u8BAD\u5E93\uFF08`lessons/`\uFF0C\u53EF\u8C03 `ledger_lessons` \u542F\u7528\uFF09");
   }
-  const extReg = path16.join(paths.extensionsDir, "registry.json");
+  const extReg = path17.join(paths.extensionsDir, "registry.json");
   if (!fs16.existsSync(extReg)) {
     unenabled.push("\u81EA\u5B9A\u4E49\u6269\u5C55\u8BB0\u5FC6\uFF08`extensions/`\uFF0C\u53EF\u8C03 `ledger_extension` \u6302\u8F7D 6 \u79CD\u6A21\u5F0F\uFF09");
   }
@@ -6406,11 +6682,11 @@ function renderUnenabledCapabilitiesAndUpgrade(projectRoot, manifest) {
 // packages/core/src/injection.js
 function sessionStatePath(conversationId) {
   const safeId = String(conversationId || "default").replace(/[^a-zA-Z0-9_-]/g, "_");
-  return path17.join(getPluginDataDir(), `session-state-${safeId}.json`);
+  return path18.join(getPluginDataDir(), `session-state-${safeId}.json`);
 }
 function blockHistoryPath(projectRoot) {
   const safe = fnv1a(String(projectRoot || "default"));
-  return path17.join(getPluginDataDir(), `block-history-${safe}.json`);
+  return path18.join(getPluginDataDir(), `block-history-${safe}.json`);
 }
 function loadSessionState(conversationId) {
   return readJsonSafe(sessionStatePath(conversationId), {
@@ -6577,7 +6853,7 @@ function renderActiveForInjection(activeContent, settings, anchoredFiles = [], {
   const blocks = splitMarkdownBlocks(activeContent);
   const mustScore = Number(settings.weightMustInject ?? 70);
   const doneCap = Number(settings.weightDoneCap ?? 25);
-  const anchorNames = (anchoredFiles || []).map((f) => path17.basename(String(f || "")).toLowerCase()).filter(Boolean);
+  const anchorNames = (anchoredFiles || []).map((f) => path18.basename(String(f || "")).toLowerCase()).filter(Boolean);
   const blockHistory = updateAndLoadBlockHistory(projectRoot, blocks, settings.blockHistoryMax || 30);
   const scored = blocks.map((b, idx) => scoreLedgerBlock(b, idx, { anchorNames, blockHistory, settings }));
   let mustBlocks;
@@ -6740,7 +7016,7 @@ function renderMemoryMap(projectRoot, status, settings) {
   const exts = settings.enableExtensions && settings.injectExtensionSummary ? listExtensions(projectRoot).filter((e) => e.injectSummary || e.inject) : [];
   const lines = [
     "### \u8BB0\u5FC6\u9762\u5730\u56FE\u4E0E\u9605\u8BFB\u987A\u5E8F",
-    `- **\u9879\u76EE**\uFF1A\`${path17.basename(projectRoot)}\`\uFF08V${status.protocolVersion} \xB7 rev ${status.revision} \xB7 \u6D3B\u8DC3\u53F0\u8D26 ${status.activeLines}/${status.maxActiveLines} \u884C\uFF09`,
+    `- **\u9879\u76EE**\uFF1A\`${path18.basename(projectRoot)}\`\uFF08V${status.protocolVersion} \xB7 rev ${status.revision} \xB7 \u6D3B\u8DC3\u53F0\u8D26 ${status.activeLines}/${status.maxActiveLines} \u884C\uFF09`,
     `- **\u5361\u7247\u5E93**\uFF1A\u51B3\u7B56\u5361 \`decisions/\`\uFF08${status.counts.decisions}\uFF09\xB7 \u76EE\u6807\u6811 \`goals/\`\uFF08${status.counts.goals}\uFF09\xB7 \u7ECF\u9A8C\u6559\u8BAD \`lessons/\`\uFF08${status.counts.lessons}\uFF09\xB7 \u4EA4\u63A5\u5355 \`_handoff/\`\uFF08${status.counts.handoffs}\uFF09`,
     `- **\u68C0\u7D22\u5165\u53E3**\uFF1A\u5148 \`ledger_search\` \u641C\u5168\u8BB0\u5FC6\u9762\uFF0C\u518D \`ledger_read\` \u8BFB\u539F\u6587\uFF1B\u56DE\u67E5\u88AB\u538B\u6389\u7684\u9010\u5B57\u5386\u53F2\u7528 \`ledger_recall\`\uFF08\u5148 \`mode:"index"\` \u518D \`mode:"events"\`\uFF09\u3002`
   ];
@@ -6773,7 +7049,7 @@ function buildSessionStartInjection({ conversationId, cwd, workspacePaths = [] }
   const activeDoc = readCoreDocument(resolved.projectRoot, "active");
   const injectedActive = renderActiveForInjection(activeDoc.content, settings, [], { projectRoot: resolved.projectRoot });
   const sections = [
-    `\u3010\u9879\u76EE\u53F0\u8D26 \xB7 \u5F00\u5C40\u6CE8\u5165\uFF08${path17.basename(resolved.projectRoot)} \xB7 rev ${status.revision}\uFF09\u3011`,
+    `\u3010\u9879\u76EE\u53F0\u8D26 \xB7 \u5F00\u5C40\u6CE8\u5165\uFF08${path18.basename(resolved.projectRoot)} \xB7 rev ${status.revision}\uFF09\u3011`,
     injectedActive.body
   ];
   if (settings.injectMemoryMap) {
@@ -7091,7 +7367,7 @@ function buildExternalCompactionBundle({
   const surfaceMap = settings.fileAnchor ? renderSurfaceMap(projectRoot, { limit: 6 }) : "";
   const handoff = getLatestHandoff(projectRoot);
   const headerText = [
-    `# \u9AD8\u4FDD\u771F\u5916\u90E8\u538B\u7F29\u63A5\u529B\u5305 \xB7 ${path18.basename(projectRoot)}\uFF08rev ${manifest.revision || 1} \xB7 ${formatLocalTime(/* @__PURE__ */ new Date(), true)}\uFF09`,
+    `# \u9AD8\u4FDD\u771F\u5916\u90E8\u538B\u7F29\u63A5\u529B\u5305 \xB7 ${path19.basename(projectRoot)}\uFF08rev ${manifest.revision || 1} \xB7 ${formatLocalTime(/* @__PURE__ */ new Date(), true)}\uFF09`,
     `> \u672C\u4F1A\u8BDD\u7531\u5916\u90E8\u9AD8\u4FDD\u771F\u538B\u7F29\u5668\u4ECE\u539F\u4F1A\u8BDD \`${conversationId}\` \u65E0\u635F\u63A5\u529B\u542F\u52A8\u3002\u539F\u4F1A\u8BDD\u5168\u91CF\u9010\u5B57\u8F68\u8FF9\u3001L4 \u4E0E V3 \u80F6\u56CA\u539F\u4EF6\u5B8C\u6574\u4FDD\u7559\u5728\u78C1\u76D8\uFF0C\u9047\u7EC6\u8282\u8BF7\u4E3B\u52A8 \`ledger_recall\` \u8BFB\u539F\u4EF6\u3002`
   ].join("\n");
   const extraZoneASection = nextTaskHint ? `## \u{1F3AF} \u672C\u8F6E\u63A5\u529B\u6307\u5B9A\u7126\u70B9
@@ -7119,7 +7395,7 @@ ${nextTaskHint.trim()}` : "";
   const latestFocusLine = assembled.tailFocus?.substantiveRequests?.slice(-1)?.[0]?.text?.slice(0, 140) || "";
   const slashCompactDirective = [
     `/compact \u8BF7\u4E25\u683C\u4FDD\u7559\u5F53\u524D\u672B\u5C3E\u7126\u70B9\u4E0E\u5E95\u7EBF\u7EA6\u675F\uFF0C\u7981\u6B62\u628A\u5DF2\u5B8C\u6210\u65E7\u95EE\u9898\u91CD\u5224\u4E3A\u73B0\u884C\u4EFB\u52A1\uFF1A`,
-    `\u9879\u76EE=${path18.basename(projectRoot)} (rev ${manifest.revision || 1})\uFF1B`,
+    `\u9879\u76EE=${path19.basename(projectRoot)} (rev ${manifest.revision || 1})\uFF1B`,
     nextTaskHint ? `\u5F53\u524D\u76EE\u6807\uFF1A${nextTaskHint.trim()}\uFF1B` : latestFocusLine ? `\u5F53\u524D\u5C3E\u6BB5\u7126\u70B9\uFF1A${latestFocusLine}\uFF1B` : "",
     ...keeps.length > 0 ? [`\u5FC5\u7559\u4E8B\u9879\uFF1A${keeps.slice(0, 6).join("\uFF1B")}\uFF1B`] : [],
     compactRes.capsuleArtifact?.ok ? `\u9010\u5B57\u80F6\u56CA\u539F\u4EF6\u5DF2\u843D\u76D8\uFF1A${compactRes.capsuleArtifact.capRelFromProj}\u3002` : ""
@@ -7179,7 +7455,7 @@ async function launchRelayConversation({
 
 // packages/core/src/board-service.js
 import fs18 from "node:fs";
-import path19 from "node:path";
+import path20 from "node:path";
 var BOARD_MAX_FILE_BYTES = 8 * 1024 * 1024;
 var BOARD_MAX_SCAN_ITEMS = 2e3;
 function getWorkbenchBootstrap({ projectRoot = null, conversationId = null, workspacePaths = [] } = {}) {
@@ -7402,7 +7678,7 @@ function scanMarkdownFilesBounded(baseDir, memoryRoot, category, { maxItems = BO
         truncatedByCap = true;
         break;
       }
-      const full = path19.join(dir, ent.name);
+      const full = path20.join(dir, ent.name);
       try {
         if (fs18.lstatSync(full).isSymbolicLink()) continue;
       } catch {
@@ -7411,10 +7687,10 @@ function scanMarkdownFilesBounded(baseDir, memoryRoot, category, { maxItems = BO
       if (ent.isDirectory()) {
         walk(full, depth + 1);
       } else if (ent.isFile() && ent.name.endsWith(".md")) {
-        if (filterDirName && path19.basename(dir) !== filterDirName) continue;
+        if (filterDirName && path20.basename(dir) !== filterDirName) continue;
         try {
           const stat = fs18.statSync(full);
-          const relInMem = path19.relative(memoryRoot, full).replace(/\\/g, "/");
+          const relInMem = path20.relative(memoryRoot, full).replace(/\\/g, "/");
           results.push({
             category,
             name: ent.name,
@@ -7477,7 +7753,7 @@ function boardReadOnlyFile(projectRoot, relPathInMemory) {
     return { ok: false, error: "\u7F3A\u5C11\u76F8\u5BF9\u8DEF\u5F84 relPath\u3002" };
   }
   const paths = resolveProjectPaths(projectRoot, manifest);
-  const targetAbs = path19.resolve(paths.memoryRoot, relPathInMemory);
+  const targetAbs = path20.resolve(paths.memoryRoot, relPathInMemory);
   if (!isUnderReal(paths.memoryRoot, targetAbs)) {
     return { ok: false, error: "\u5B89\u5168\u62D2\u7EDD\uFF1A\u53EA\u8BFB\u8DEF\u5F84\u8D8A\u51FA\u8BB0\u5FC6\u76EE\u5F55\u8FB9\u754C\u3002" };
   }
@@ -7504,7 +7780,7 @@ function boardReadOnlyFile(projectRoot, relPathInMemory) {
     const raw = readTextSafe(targetAbs) || "";
     return {
       ok: true,
-      relPath: path19.relative(paths.memoryRoot, targetAbs).replace(/\\/g, "/"),
+      relPath: path20.relative(paths.memoryRoot, targetAbs).replace(/\\/g, "/"),
       bytes: lstat.size,
       updatedAt: formatLocalTime(lstat.mtimeMs, true),
       content: stripFingerprints(raw),
@@ -7613,6 +7889,7 @@ export {
   decodeKey,
   detectActualCompactionLimit,
   detectEpilogueTriggers,
+  detectPrincipleMutation,
   detectStaleLedgerBanners,
   diffSettings,
   discoverSubprojects,
@@ -7641,9 +7918,11 @@ export {
   getLedgerMemoryHome,
   getLegacyDataDirs,
   getMemoryItemDetail,
+  getPluginBackupRoot,
   getPluginDataDir,
   getPrincipleAuthStatus,
   getProjectStatus,
+  getRuntimeRoot,
   getSessionContext,
   getSessionLock,
   getSettingSpecsForPlatform,
@@ -7766,6 +8045,7 @@ export {
   validateCardFields,
   verifyManifestMirror,
   withFileLock,
+  withFileLockAsync,
   writeActiveLedger,
   writeCapabilityManifest,
   writeCard,
