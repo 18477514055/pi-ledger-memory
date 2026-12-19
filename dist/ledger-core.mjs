@@ -6848,6 +6848,7 @@ function savePrincipleState(state) {
   writeJsonAtomic(principleStatePath(), state);
 }
 function proposePrinciple(projectRoot, { title, content, rationale = "", conversationId = "unknown" } = {}) {
+  projectRoot = resolveRealSafe(projectRoot);
   const cleanContent = String(content || "").trim();
   const cleanTitle = String(title || "").trim();
   const cleanRationale = String(rationale || "").trim();
@@ -6882,7 +6883,8 @@ function proposePrinciple(projectRoot, { title, content, rationale = "", convers
 function listPrincipleProposals(projectRoot = null) {
   const state = loadPrincipleState();
   if (!projectRoot) return state.proposals;
-  return state.proposals.filter((p) => p.projectRoot === projectRoot);
+  const canonical = resolveRealSafe(projectRoot);
+  return state.proposals.filter((p) => p.projectRoot === canonical);
 }
 function decidePrincipleProposal(proposalId, approve = true) {
   const state = loadPrincipleState();
@@ -6918,6 +6920,7 @@ ${proposal.content}
   return { ok: true, proposal };
 }
 function grantPrincipleAuthWindow(projectRoot, minutes = 10) {
+  projectRoot = resolveRealSafe(projectRoot);
   const state = loadPrincipleState();
   const expiresAt = Date.now() + Math.max(1, Math.min(60, Number(minutes) || 10)) * 60 * 1e3;
   state.authWindows[projectRoot] = {
@@ -6934,6 +6937,7 @@ function grantPrincipleAuthWindow(projectRoot, minutes = 10) {
   };
 }
 function getPrincipleAuthStatus(projectRoot) {
+  projectRoot = resolveRealSafe(projectRoot);
   const state = loadPrincipleState();
   const win = state.authWindows[projectRoot];
   if (!win || win.remainingUses <= 0 || Date.now() > win.expiresAt) {
@@ -6948,6 +6952,7 @@ function getPrincipleAuthStatus(projectRoot) {
   };
 }
 function writePrinciplesWithAuth(projectRoot, { content, conversationId = "unknown", bypassByUserApp = false }) {
+  projectRoot = resolveRealSafe(projectRoot);
   const manifest = readManifest(projectRoot);
   if (!manifest) throw new Error("\u9879\u76EE\u5C1A\u672A\u521D\u59CB\u5316\u53F0\u8D26\u3002");
   if (!bypassByUserApp) {
