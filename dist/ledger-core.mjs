@@ -9,7 +9,7 @@ var PROTOCOL_V5 = 5;
 var PROTOCOL_V4 = 4;
 var PROTOCOL_V3 = 3;
 var PROTOCOL_V2 = 2;
-var CORE_VERSION = "3.0.0";
+var CORE_VERSION = "3.2.0";
 function findManifestFile(projectRoot) {
   if (!projectRoot || typeof projectRoot !== "string") return null;
   for (const fileName of MANIFEST_CANDIDATES) {
