@@ -5,6 +5,7 @@ var MANIFEST_FILE_V4 = ".ledger-memory.json";
 var MANIFEST_FILE_LEGACY = ".dsh-ledger.json";
 var MANIFEST_CANDIDATES = [MANIFEST_FILE_V4, MANIFEST_FILE_LEGACY];
 var MANIFEST_FILE = MANIFEST_FILE_V4;
+var PROTOCOL_V5 = 5;
 var PROTOCOL_V4 = 4;
 var PROTOCOL_V3 = 3;
 var PROTOCOL_V2 = 2;
@@ -24,7 +25,7 @@ function hasAnyManifest(projectRoot) {
 }
 function protocolVersionOf(manifest, manifestFileName = null) {
   if (!manifest || typeof manifest !== "object") return 0;
-  if (Number(manifest.protocolVersion) >= PROTOCOL_V4) return PROTOCOL_V4;
+  if (Number(manifest.protocolVersion) >= PROTOCOL_V4) return Number(manifest.protocolVersion);
   if (manifestFileName === MANIFEST_FILE_V4 || manifest._manifestFile === MANIFEST_FILE_V4) {
     return PROTOCOL_V4;
   }
@@ -34,12 +35,7 @@ function protocolVersionOf(manifest, manifestFileName = null) {
   return PROTOCOL_V2;
 }
 function manifestFileNameOf(manifest, projectRoot = null) {
-  if (manifest?._manifestFile === MANIFEST_FILE_V4 || Number(manifest?.protocolVersion) >= PROTOCOL_V4) {
-    return MANIFEST_FILE_V4;
-  }
-  if (manifest?._manifestFile === MANIFEST_FILE_LEGACY) {
-    return MANIFEST_FILE_LEGACY;
-  }
+  if (MANIFEST_CANDIDATES.includes(manifest?._manifestFile)) return manifest._manifestFile;
   if (projectRoot) {
     const found = findManifestFile(projectRoot);
     if (found) return found.fileName;
@@ -48,6 +44,7 @@ function manifestFileNameOf(manifest, projectRoot = null) {
 }
 function fingerprintBrandOf(manifest, projectRoot = null) {
   const fn = manifest?._manifestFile || (projectRoot ? findManifestFile(projectRoot)?.fileName : null);
+  if (fn === MANIFEST_FILE_LEGACY) return "v3";
   return protocolVersionOf(manifest, fn) >= PROTOCOL_V4 ? "v4" : "v3";
 }
 
@@ -207,9 +204,9 @@ function getLegacyDataDirs() {
 }
 function normalizeSessionKey(conversationId, platform = null) {
   const cid = String(conversationId || "default").trim() || "default";
-  if (!platform || cid.includes(":")) return cid;
+  if (!platform) return cid;
   const p = String(platform).trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
-  return p ? `${p}:${cid}` : cid;
+  return p && !cid.startsWith(`${p}:`) ? `${p}:${cid}` : cid;
 }
 var SLEEP_BUF = typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
 function sleepSyncSafe(ms) {
@@ -325,6 +322,19 @@ function normalizePathKey(p) {
   const resolved = resolveRealSafe(p).replace(/\\/g, "/").replace(/\/+$/, "");
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
+var activeWriters = /* @__PURE__ */ new Set();
+function withProjectWriter(root, fn) {
+  const key = `writer-${shaHex(normalizePathKey(root))}`;
+  if (activeWriters.has(key)) return fn();
+  return withFileLock(key, () => {
+    activeWriters.add(key);
+    try {
+      return fn();
+    } finally {
+      activeWriters.delete(key);
+    }
+  }, { timeoutMs: 5e3, staleMs: 12e4 });
+}
 function countLines(text) {
   if (!text) return 0;
   return text.split(/\r?\n/).length;
@@ -345,16 +355,526 @@ function getArchiveSubdir(date = /* @__PURE__ */ new Date(), mode = "month") {
 }
 
 // packages/core/src/fingerprint.js
-import fs3 from "node:fs";
-import path3 from "node:path";
+import fs5 from "node:fs";
+import path5 from "node:path";
+import crypto3 from "node:crypto";
+
+// packages/core/src/v5-io.js
+import fs4 from "node:fs";
+import path4 from "node:path";
+
+// packages/core/src/v5-codec.js
 import crypto2 from "node:crypto";
 var FP_VERSION = 1;
-var FP_MARK_V4 = "<!-- ledger-memory-fp:";
-var FP_MARK_V3 = "<!-- dsh-ledger-fp:";
-var FP_MARK = FP_MARK_V4;
+var FP_MARK = "<!-- dsh-ledger-fp:";
+var FP_RE = /<!--\s*(?:dsh-ledger-fp|ledger-memory-fp):\s*v=(\d+)\s+kind=([a-z][a-z0-9_-]*)\s+project=([0-9a-f]{16})\s+key=(\S+?)\s+check=([0-9a-f]{8})\s+seal=([0-9a-f]{8})\s*-->/;
+var FP_RE_LEGACY = /<!--\s*(?:dsh-ledger-fp|ledger-memory-fp):\s*v=(\d+)\s+kind=([a-z][a-z0-9_-]*)\s+project=([0-9a-f]{16})\s+key=(\S+?)\s+sha8=([0-9a-f]{8})\s*-->/;
+function sha8Of(text) {
+  return crypto2.createHash("sha256").update(text, "utf8").digest("hex").slice(0, 8);
+}
+function identityCheck(v, kind, project, key) {
+  return sha8Of(`${v}|${kind}|${project}|${key}`);
+}
 var KIND_RE = /^[a-z][a-z0-9_-]*$/;
 var PROJ_RE = /^[0-9a-f]{16}$/;
 var SHA8_RE = /^[0-9a-f]{8}$/;
+function decodeKey(enc) {
+  return String(enc ?? "").replace(/%([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+}
+function keyIsSafe(key) {
+  return typeof key === "string" && key !== "" && !/[\s<>]|-->|[\u0000-\u001f\u007f]/.test(key);
+}
+function renderFingerprintLine(f) {
+  const v = Number.isFinite(f?.v) ? f.v : FP_VERSION;
+  const kind = String(f?.kind ?? "");
+  const project = String(f?.project ?? "");
+  const key = String(f?.key ?? "-") || "-";
+  if (!KIND_RE.test(kind)) throw new Error(`\u6307\u7EB9 kind \u975E\u6CD5: ${kind}`);
+  if (!PROJ_RE.test(project)) throw new Error(`\u6307\u7EB9 project \u975E\u6CD5: ${project}`);
+  if (!keyIsSafe(key)) throw new Error(`\u6307\u7EB9 key \u975E\u6CD5\uFF08\u542B\u7A7A\u767D/\u5C16\u62EC\u53F7/\u63A7\u5236\u5B57\u7B26\uFF09: ${key}`);
+  const check = identityCheck(v, kind, project, key);
+  const seal = SHA8_RE.test(String(f?.seal ?? "")) ? String(f.seal) : sha8Of("");
+  const tag = f?.brand === "v4" ? "ledger-memory-fp" : "dsh-ledger-fp";
+  return `<!-- ${tag}: v=${v} kind=${kind} project=${project} key=${key} check=${check} seal=${seal} -->`;
+}
+function isFingerprintLine(line) {
+  return typeof line === "string" && (line.includes(FP_MARK) || line.includes("<!-- ledger-memory-fp:"));
+}
+var INLINE_KEY = "([^\\s<>]+?)";
+var INLINE_RE = new RegExp(`<!--(?:dsh-id|ledger-id):([0-9a-f]{16}):${INLINE_KEY}-->`);
+var INLINE_MARK = "<!--dsh-id:";
+function parseFingerprint(text, headLines = 8) {
+  if (typeof text !== "string" || text === "") return { ok: false, reason: "\u7A7A\u6587\u672C" };
+  const lines = text.split("\n", headLines);
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = lines[i].match(FP_RE);
+    if (m !== null) {
+      const fp = {
+        v: Number(m[1]),
+        kind: m[2],
+        project: m[3],
+        key: m[4],
+        check: m[5],
+        seal: m[6],
+        legacy: false
+      };
+      const want = identityCheck(fp.v, fp.kind, fp.project, fp.key);
+      const checkOk = want === fp.check;
+      return {
+        ok: true,
+        fp,
+        checkOk,
+        line: i,
+        raw: m[0],
+        ...checkOk ? {} : { warning: `\u8EAB\u4EFD\u81EA\u8BC1\u4F4D\u4E0D\u7B26\uFF08\u5B58 ${fp.check}\uFF0C\u5B9E\u7B97 ${want}\uFF09\u21D2 \u6307\u7EB9\u88AB\u6539\u574F\u8FC7` }
+      };
+    }
+    const lm = lines[i].match(FP_RE_LEGACY);
+    if (lm !== null) {
+      const fp = {
+        v: Number(lm[1]),
+        kind: lm[2],
+        project: lm[3],
+        key: lm[4],
+        check: null,
+        seal: lm[5],
+        legacy: true
+      };
+      return {
+        ok: true,
+        fp,
+        checkOk: true,
+        line: i,
+        raw: lm[0],
+        warning: "\u65E7\u683C\u5F0F\u6307\u7EB9\uFF08\u65E0 check \u4F4D\uFF09\uFF0C\u5EFA\u8BAE\u91CD\u5199\u5347\u7EA7"
+      };
+    }
+  }
+  return { ok: false, reason: "\u5934\u90E8\u65E0\u6307\u7EB9" };
+}
+function applyFingerprint(text, id, opts = {}) {
+  const src = typeof text === "string" ? text : "";
+  const strip = opts.strip === true;
+  const hasBom = src.startsWith("\uFEFF");
+  const bodyIn = hasBom ? src.slice(1) : src;
+  const lines = bodyIn.split("\n");
+  const kept = [];
+  let removed = 0;
+  for (const line2 of lines) {
+    if (isFingerprintLine(line2)) {
+      removed += 1;
+      continue;
+    }
+    kept.push(line2);
+  }
+  const body = kept.join("\n");
+  if (strip) return { text: hasBom ? `\uFEFF${body}` : body, removed, added: false };
+  const seal = sha8Of(body);
+  const line = renderFingerprintLine({
+    kind: id?.kind,
+    project: id?.project,
+    key: id?.key,
+    seal
+  });
+  const out = `${line}
+${body}`;
+  return { text: hasBom ? `\uFEFF${out}` : out, removed, added: true };
+}
+function verifySeal(text, parsed) {
+  const p = parsed !== void 0 ? parsed : (() => {
+    const r3 = readFingerprint3(text);
+    return r3.ok === true ? r3 : parseFingerprint(text);
+  })();
+  if (p?.ok !== true) return { ok: false, reason: "\u65E0\u6307\u7EB9\u53EF\u6821\u9A8C" };
+  const wantSeal = p?.fp?.seal ?? p?.seal;
+  if (typeof wantSeal !== "string" || wantSeal === "") {
+    return { ok: false, reason: "\u65E0\u5185\u5BB9\u6821\u9A8C\u4F4D\uFF08\u53EF\u80FD\u662F\u65E7\u683C\u5F0F\u6216\u4EC5\u5269\u884C\u5185\u4FE1\u6807\uFF09" };
+  }
+  const isLegacySingle = p?.fp !== void 0 && !Array.isArray(p?.sources) || Array.isArray(p?.sources) && p.sources.length === 1 && p.sources[0] === "legacy";
+  if (Array.isArray(p?.seals) && p.seals.length >= 2) {
+    for (const sItem of p.seals) {
+      if (sItem.seal !== wantSeal) {
+        return {
+          ok: false,
+          reason: `\u591A\u8F7D\u4F53\u5185\u5BB9\u6821\u9A8C\u4F4D\u4E0D\u4E00\u81F4\uFF08${p.seals.map((x) => `${x.src}:${x.seal}`).join(" vs ")}\uFF09\u21D2 \u6B63\u6587\u6216\u8F7D\u4F53\u88AB\u90E8\u5206\u6539\u8FC7`
+        };
+      }
+    }
+  }
+  let stripped;
+  if (isLegacySingle) {
+    stripped = applyFingerprint(text, void 0, { strip: true }).text;
+  } else {
+    stripped = applyFingerprint3(text, void 0, { strip: true, forSeal: true }).text;
+  }
+  const body = stripped.startsWith("\uFEFF") ? stripped.slice(1) : stripped;
+  const want = sha8Of(body);
+  if (want !== wantSeal) {
+    return { ok: false, reason: `\u5185\u5BB9\u6821\u9A8C\u4F4D\u4E0D\u7B26\uFF08\u5B58 ${wantSeal}\uFF0C\u5B9E ${want}\uFF09\u21D2 \u6B63\u6587\u88AB\u6539\u8FC7` };
+  }
+  return { ok: true };
+}
+function fpPayload(v, kind, project, key, check, seal) {
+  return `v=${v} kind=${kind} project=${project} key=${key} check=${check} seal=${seal}`;
+}
+var PAYLOAD_RE = /v=(\d+)\s+kind=([a-z][a-z0-9_-]*)\s+project=([0-9a-f]{16})\s+key=(\S+?)\s+check=([0-9a-f]{8})\s+seal=([0-9a-f]{8})/;
+function parsePayload(s) {
+  const m = PAYLOAD_RE.exec(s ?? "");
+  if (m === null) return null;
+  return { v: Number(m[1]), kind: m[2], project: m[3], key: m[4], check: m[5], seal: m[6] };
+}
+function applyFingerprint3(text, id, opts = {}) {
+  const src = typeof text === "string" ? text : "";
+  const strip = opts.strip === true;
+  const hasBom = src.startsWith("\uFEFF");
+  let s = (hasBom ? src.slice(1) : src).replace(/\r\n/g, "\n");
+  let removed = 0;
+  const fmM = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(s);
+  let fmInner = "";
+  if (fmM !== null && fmM[1].split("\n").some((l) => {
+    const t = l.trimStart();
+    return t.startsWith("dsh-fp-front:") || t.startsWith("ledger-fp-front:");
+  })) {
+    fmInner = fmM[1];
+    s = s.slice(fmM[0].length);
+    removed += 1;
+  }
+  {
+    const rawLines = s.split("\n");
+    const fencedSet = computeFencedLineSetForFp(rawLines);
+    const keptLines = [];
+    const inlineWithSp = new RegExp(`[ \\t]?${INLINE_RE.source}`, "g");
+    for (let idx = 0; idx < rawLines.length; idx += 1) {
+      const l = rawLines[idx];
+      if (fencedSet.has(idx)) {
+        if (/^\s*(`{3,}|~{3,})/.test(l)) {
+          keptLines.push(
+            l.replace(inlineWithSp, () => {
+              removed += 1;
+              return "";
+            })
+          );
+        } else {
+          keptLines.push(l);
+        }
+        continue;
+      }
+      if (/^\[(?:dsh-fp-link|ledger-fp-link)\]:.*$/.test(l)) {
+        removed += 1;
+        continue;
+      }
+      if (/^\s*<!--\s*(?:dsh-ledger-fp|ledger-memory-fp):[\s\S]*?-->\s*$/.test(l)) {
+        removed += 1;
+        continue;
+      }
+      let nextL = l.replace(inlineWithSp, () => {
+        removed += 1;
+        return "";
+      });
+      keptLines.push(nextL);
+    }
+    s = keptLines.join("\n");
+  }
+  s = s.replace(/^\n+/, "").replace(/\s+$/, "");
+  if (strip) {
+    if (opts.forSeal === true) return { text: s, removed, added: false };
+    const keep2 = fmInner.split("\n").filter((l) => {
+      const t = l.trimStart();
+      return l.trim() !== "" && !t.startsWith("dsh-fp-front:") && !t.startsWith("ledger-fp-front:");
+    });
+    const head = keep2.length > 0 ? `---
+${keep2.join("\n")}
+---
+` : "";
+    const out2 = `${head}${s}`;
+    return { text: hasBom ? `\uFEFF${out2}` : out2, removed, added: false };
+  }
+  const v = Number.isFinite(id?.v) ? id.v : FP_VERSION;
+  const kind = String(id?.kind ?? "");
+  const project = String(id?.project ?? "");
+  const key = String(id?.key ?? "-") || "-";
+  if (!KIND_RE.test(kind)) throw new Error(`\u6307\u7EB9 kind \u975E\u6CD5: ${kind}`);
+  if (!PROJ_RE.test(project)) throw new Error(`\u6307\u7EB9 project \u975E\u6CD5: ${project}`);
+  if (!keyIsSafe(key)) throw new Error(`\u6307\u7EB9 key \u975E\u6CD5\uFF08\u542B\u7A7A\u767D/\u5C16\u62EC\u53F7/\u63A7\u5236\u5B57\u7B26\uFF09: ${key}`);
+  const check = identityCheck(v, kind, project, key);
+  const seal = sha8Of(s);
+  const isV4Brand = opts.brand === "v4";
+  const inlineTag = isV4Brand ? "ledger-id" : "dsh-id";
+  const frontKey = isV4Brand ? "ledger-fp-front" : "dsh-fp-front";
+  const linkKey = isV4Brand ? "ledger-fp-link" : "dsh-fp-link";
+  const linkTag = isV4Brand ? "ledger-memory-fp" : "dsh-ledger-fp";
+  const payload = fpPayload(v, kind, project, key, check, seal);
+  const lines = s.split("\n");
+  const bodyFencedSet = computeFencedLineSetForFp(lines);
+  let placed = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lines[i].trim() === "" || bodyFencedSet.has(i)) continue;
+    const mTrail = /[ \t]*$/.exec(lines[i]);
+    const trail = mTrail === null ? "" : mTrail[0];
+    const content = lines[i].slice(0, lines[i].length - trail.length);
+    lines[i] = `${content} <!--${inlineTag}:${project}:${key}-->${trail}`;
+    placed = true;
+    break;
+  }
+  if (!placed) {
+    for (let i = 0; i < lines.length; i += 1) {
+      if (lines[i].trim() === "") continue;
+      const mTrail = /[ \t]*$/.exec(lines[i]);
+      const trail = mTrail === null ? "" : mTrail[0];
+      const content = lines[i].slice(0, lines[i].length - trail.length);
+      lines[i] = `${content} <!--${inlineTag}:${project}:${key}-->${trail}`;
+      placed = true;
+      break;
+    }
+  }
+  let body = lines.join("\n");
+  if (!placed) body = `<!--${inlineTag}:${project}:${key}-->`;
+  const keep = fmInner.split("\n").filter((l) => {
+    const t = l.trimStart();
+    return l.trim() !== "" && !t.startsWith("dsh-fp-front:") && !t.startsWith("ledger-fp-front:");
+  });
+  const fmLines = [...keep, `${frontKey}: ${payload}`];
+  const out = `---
+${fmLines.join("\n")}
+---
+${body}
+
+[${linkKey}]: ${linkTag} ${payload}
+`;
+  return { text: hasBom ? `\uFEFF${out}` : out, removed, added: true };
+}
+function computeFencedLineSetForFp(lines) {
+  let bodyEnd = lines.length;
+  while (bodyEnd > 0) {
+    const tail = lines[bodyEnd - 1];
+    if (tail.trim() === "" || /^\[(?:dsh-fp-link|ledger-fp-link)\]:\s*(?:dsh-ledger-fp|ledger-memory-fp)\b/.test(tail)) {
+      bodyEnd -= 1;
+    } else {
+      break;
+    }
+  }
+  const fenced = /* @__PURE__ */ new Set();
+  let openFence = null;
+  for (let i = 0; i < bodyEnd; i += 1) {
+    const l = lines[i];
+    if (openFence === null) {
+      const m = /^\s*(`{3,}|~{3,})(.*)$/.exec(l);
+      if (m !== null && (m[1][0] !== "`" || !m[2].includes("`"))) {
+        openFence = { ch: m[1][0], len: m[1].length };
+        fenced.add(i);
+      }
+    } else {
+      fenced.add(i);
+      const closeRe = new RegExp(`^\\s*${openFence.ch}{${openFence.len},}\\s*$`);
+      if (closeRe.test(l)) {
+        openFence = null;
+      }
+    }
+  }
+  return fenced;
+}
+function stripFencedCodeForFp(s) {
+  const lines = s.split("\n");
+  const fencedSet = computeFencedLineSetForFp(lines);
+  const inlineOnlyRe = new RegExp(INLINE_RE.source);
+  const out = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const l = lines[i];
+    if (fencedSet.has(i)) {
+      const mInl = /^\s*(`{3,}|~{3,})/.test(l) ? inlineOnlyRe.exec(l) : null;
+      out.push(mInl !== null ? mInl[0] : "");
+      continue;
+    }
+    const stripped = l.replace(/`[^`\n]*`/g, (m) => " ".repeat(m.length));
+    out.push(stripped);
+  }
+  return out.join("\n");
+}
+function readFingerprint3(text, opts = {}) {
+  const t = (typeof text === "string" ? text : "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+  const found = [];
+  const corrupt = [];
+  const fmM = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(t);
+  let afterFm = t;
+  if (fmM !== null) {
+    const line = fmM[1].split("\n").find((l) => {
+      const s = l.trimStart();
+      return s.startsWith("dsh-fp-front:") || s.startsWith("ledger-fp-front:");
+    });
+    if (line !== void 0) {
+      const p = parsePayload(line.slice(line.indexOf(":") + 1));
+      if (p !== null) found.push({ src: "frontmatter", id: p });
+      else corrupt.push("frontmatter");
+      afterFm = t.slice(fmM[0].length);
+    }
+  }
+  const unfenced = stripFencedCodeForFp(afterFm);
+  const lm = /^\[(?:dsh-fp-link|ledger-fp-link)\]:\s*(?:dsh-ledger-fp|ledger-memory-fp)(?:\s+(.*))?$/m.exec(unfenced);
+  if (lm !== null) {
+    const p = parsePayload(lm[1]);
+    if (p !== null) found.push({ src: "link", id: p });
+    else corrupt.push("link");
+  }
+  const im = INLINE_RE.exec(unfenced);
+  if (im !== null) found.push({ src: "inline", id: { project: im[1], key: im[2] } });
+  else if (unfenced.split("\n", 8).some((l) => (l.includes(INLINE_MARK) || l.includes("<!--ledger-id:")) && l.includes("-->"))) corrupt.push("inline");
+  const om = FP_RE.exec(unfenced);
+  if (om !== null) {
+    found.push({ src: "legacy", id: { v: Number(om[1]), kind: om[2], project: om[3], key: om[4], check: om[5], seal: om[6] } });
+  } else {
+    const oml = FP_RE_LEGACY.exec(unfenced);
+    if (oml !== null) {
+      found.push({ src: "legacy", id: { v: Number(oml[1]), kind: oml[2], project: oml[3], key: oml[4], check: void 0, seal: oml[5] } });
+    } else if (/<!--\s*(?:dsh-ledger-fp|ledger-memory-fp):[\s\S]*?-->/.test(unfenced)) {
+      corrupt.push("legacy");
+    }
+  }
+  if (corrupt.length > 0) {
+    return {
+      ok: false,
+      reason: `\u8F7D\u4F53\u683C\u5F0F\u635F\u574F\u6216\u8EAB\u4EFD\u81EA\u8BC1\u4F4D\u4E0D\u7B26\uFF08${corrupt.join(" / ")}\uFF09\u21D2 \u6307\u7EB9\u88AB\u5916\u90E8\u6539\u574F\uFF0C\u62D2\u7EDD\u636E\u6B64\u8BA4\u8EAB\u4EFD`,
+      corrupt,
+      all: found
+    };
+  }
+  if (found.length === 0) return { ok: false, reason: "\u4E09\u5904\u8F7D\u4F53\u90FD\u6CA1\u6709" };
+  const full = found.filter((x) => x.id.kind !== void 0);
+  if (full.length >= 2) {
+    const ref2 = full[0].id;
+    for (const x of full.slice(1)) {
+      if (x.id.kind !== ref2.kind || x.id.project !== ref2.project || x.id.key !== ref2.key) {
+        return {
+          ok: false,
+          reason: `\u591A\u8F7D\u4F53\u8EAB\u4EFD\u4E0D\u4E00\u81F4\uFF08${full.map((y) => `${y.src}:${y.id.kind}/${y.id.key}`).join(" vs ")}\uFF09`,
+          all: found
+        };
+      }
+    }
+  }
+  const inl = found.find((x) => x.src === "inline");
+  const ref = full[0]?.id;
+  if (inl !== void 0 && ref !== void 0 && (inl.id.project !== ref.project || inl.id.key !== ref.key)) {
+    return {
+      ok: false,
+      reason: `\u884C\u5185\u4FE1\u6807\u4E0E\u5176\u5B83\u8F7D\u4F53\u4E0D\u4E00\u81F4\uFF08inline:${inl.id.key} vs ${ref.kind}/${ref.key}\uFF09`,
+      all: found
+    };
+  }
+  if (opts?.verifyCheck !== false) for (const x of found) {
+    if (typeof x.id.check !== "string") continue;
+    const want = identityCheck(x.id.v, x.id.kind, x.id.project, x.id.key);
+    if (want !== x.id.check) {
+      return {
+        ok: false,
+        reason: `\u8EAB\u4EFD\u81EA\u8BC1\u4F4D\u4E0D\u7B26\uFF08${x.src} \u5B58 ${x.id.check}\uFF0C\u5B9E\u7B97 ${want}\uFF09\u21D2 \u6307\u7EB9\u88AB\u5916\u90E8\u6539\u8FC7\uFF0C\u62D2\u7EDD\u636E\u6B64\u8BA4\u8EAB\u4EFD`,
+        all: found
+      };
+    }
+  }
+  return {
+    ok: true,
+    id: ref ?? inl.id,
+    sources: found.map((x) => x.src),
+    seal: ref?.seal,
+    seals: full.map((x) => ({ src: x.src, seal: x.id.seal })).filter((x) => typeof x.seal === "string")
+  };
+}
+
+// packages/core/src/backup.js
+import fs3 from "node:fs";
+import path3 from "node:path";
+var BACKUP_DIR = "_backup";
+var HOT_FILES = /* @__PURE__ */ new Set(["LEDGER.md", "JOURNAL.md", "PRINCIPLES.md"]);
+function isHotFile(filePath) {
+  return HOT_FILES.has(path3.basename(String(filePath || "")));
+}
+function backupPathOf(memoryRoot, targetFilePath, kindLabel = "") {
+  const baseName = path3.basename(String(targetFilePath || ""));
+  const bakName = isHotFile(baseName) ? `${baseName}.bak` : `${kindLabel ? `${kindLabel}-` : ""}${baseName}.bak`;
+  const dir = path3.join(memoryRoot, BACKUP_DIR);
+  const abs = path3.join(dir, bakName);
+  if (!isUnderReal(memoryRoot, abs)) {
+    throw new Error(`\u5B89\u5168\u62D2\u7EDD\uFF1A\u5907\u4EFD\u8DEF\u5F84\u8D8A\u754C (${abs})`);
+  }
+  return abs;
+}
+function backupBeforeWrite(memoryRoot, targetFilePath, kindLabel = "") {
+  try {
+    if (!targetFilePath || !fs3.existsSync(targetFilePath)) {
+      return { ok: true, skipped: true };
+    }
+    const prev = fs3.readFileSync(targetFilePath, "utf8");
+    const bakPath = backupPathOf(memoryRoot, targetFilePath, kindLabel);
+    ensureDir(path3.dirname(bakPath));
+    writeFileAtomic(bakPath, prev);
+    return { ok: true, skipped: false, backupPath: bakPath };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+}
+function readBackup(memoryRoot, targetFilePath, kindLabel = "") {
+  const bakPath = backupPathOf(memoryRoot, targetFilePath, kindLabel);
+  return readTextSafe(bakPath);
+}
+
+// packages/core/src/v5-io.js
+var toGitRel = (root, file) => path4.relative(root, file).split(path4.sep).join("/");
+var isUnderReal2 = (base, file) => ({ ok: isUnderReal(base, file) });
+var readTextSafe2 = (file) => readTextSafe(file) ?? void 0;
+function readLocalCard(file, info, kind) {
+  try {
+    if (!fs4.lstatSync(file).isFile()) return;
+    const text = readTextSafe2(file);
+    if (!text) return;
+    const fp = readFingerprint3(text);
+    if (!fp.ok) return fp.corrupt || fp.all ? void 0 : text;
+    if (info?.manifest?.projectId && fp.id.project !== info.manifest.projectId) return;
+    if (fp.id.kind && fp.id.kind !== kind) return;
+    if (decodeKey(fp.id.key) !== path4.basename(file, ".md")) return;
+    if (fp.seal && !verifySeal2(text, fp).ok) return;
+    return text;
+  } catch {
+    return void 0;
+  }
+}
+function projectOf(root) {
+  const file = findManifestFile(root);
+  return file && isUnderReal(root, file.absPath) ? readJsonSafe(file.absPath)?.projectId : void 0;
+}
+function verifySeal2(text, parsed = readFingerprint3(text)) {
+  const result = verifySeal(text, parsed);
+  if (result.ok || !parsed.ok || !parsed.seal || parsed.seals?.some((s) => s.seal !== parsed.seal)) return result;
+  const body = applyFingerprint3(text, void 0, { strip: true }).text;
+  return sha8Of(body + "\n") === parsed.seal ? { ok: true, legacyNewline: true } : result;
+}
+function writeFileAtomic2(file, text) {
+  try {
+    try {
+      if (!fs4.lstatSync(file).isFile()) throw Error("Not a regular memory file");
+    } catch (e) {
+      if (e.code !== "ENOENT") throw e;
+    }
+    writeFileAtomic(file, text);
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, reason: e.message };
+  }
+}
+function backupBeforeWrite2({ memBase, rel, prevText }) {
+  const src = path4.resolve(memBase, rel);
+  const file = backupPathOf(memBase, src, path4.basename(path4.dirname(src)));
+  if (!isUnderReal(memBase, src) || readTextSafe2(src) !== prevText) return { ok: false, reason: "\u5361\u7247\u5DF2\u53D8\u66F4" };
+  return { ...writeFileAtomic2(file, prevText), rel: toGitRel(memBase, file) };
+}
+
+// packages/core/src/fingerprint.js
+var FP_VERSION2 = 1;
+var FP_MARK_V4 = "<!-- ledger-memory-fp:";
+var FP_MARK_V3 = "<!-- dsh-ledger-fp:";
+var FP_MARK2 = FP_MARK_V4;
+var KIND_RE2 = /^[a-z][a-z0-9_-]*$/;
+var PROJ_RE2 = /^[0-9a-f]{16}$/;
+var SHA8_RE2 = /^[0-9a-f]{8}$/;
 var FP_FIELDS_PATTERN = "v=(\\d+)\\s+kind=([a-z][a-z0-9_-]*)\\s+project=([0-9a-f]{16})\\s+key=(\\S+?)\\s+check=([0-9a-f]{8})\\s+seal=([0-9a-f]{8})";
 var FP_COMMENT_RE = new RegExp(`<!--\\s*(ledger-memory-fp|dsh-ledger-fp):\\s*${FP_FIELDS_PATTERN}\\s*-->`);
 var FP_FRONT_RE = new RegExp(`^(ledger-fp-front|dsh-fp-front):\\s*${FP_FIELDS_PATTERN}\\s*$`, "m");
@@ -363,16 +883,15 @@ var FP_LINK_RE = new RegExp(
   "m"
 );
 var FP_LEGACY_RE = /<!--\s*(?:ledger-memory-fp|dsh-ledger-fp):\s*v=(\d+)\s+kind=([a-z][a-z0-9_-]*)\s+project=([0-9a-f]{16})\s+key=(\S+?)\s+sha8=([0-9a-f]{8})\s*-->/;
-var INLINE_RE = /<!--(ledger-id|dsh-id):([0-9a-f]{16}):([^\s<>]+?)-->/;
-var INLINE_RE_GLOBAL = /\s*<!--(?:ledger-id|dsh-id):[0-9a-f]{16}:[^\s<>]+?-->/g;
+var INLINE_RE2 = /<!--(ledger-id|dsh-id):([0-9a-f]{16}):([^\s<>]+?)-->/;
 function newProjectId() {
-  return crypto2.randomBytes(8).toString("hex");
+  return crypto3.randomBytes(8).toString("hex");
 }
-function sha8Of(text) {
-  return crypto2.createHash("sha256").update(String(text ?? ""), "utf8").digest("hex").slice(0, 8);
+function sha8Of2(text) {
+  return crypto3.createHash("sha256").update(String(text ?? ""), "utf8").digest("hex").slice(0, 8);
 }
-function identityCheck(v, kind, project, key) {
-  return sha8Of(`${v}|${kind}|${project}|${key}`);
+function identityCheck2(v, kind, project, key) {
+  return sha8Of2(`${v}|${kind}|${project}|${key}`);
 }
 function encodeKey(raw) {
   let s = String(raw ?? "");
@@ -381,16 +900,16 @@ function encodeKey(raw) {
   s = s.replace(/[\u0000-\u001f\u007f]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"));
   return s;
 }
-function decodeKey(enc) {
+function decodeKey2(enc) {
   return String(enc ?? "").replace(/%([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
 }
-function keyIsSafe(key) {
+function keyIsSafe2(key) {
   return typeof key === "string" && key !== "" && !/[\s<>]|-->|[\u0000-\u001f\u007f]/.test(key);
 }
 function resolveBrand(brand) {
   return brand === "v3" || brand === "dsh" ? "v3" : "v4";
 }
-function isFingerprintLine(line) {
+function isFingerprintLine2(line) {
   if (typeof line !== "string") return false;
   return line.includes(FP_MARK_V4) || line.includes(FP_MARK_V3) || /^\s*(?:ledger-fp-front|dsh-fp-front):\s*v=\d+/.test(line) || /^\s*\[(?:ledger-fp-link|dsh-fp-link)\]:\s*(?:ledger-memory-fp|dsh-ledger-fp)\s/.test(line);
 }
@@ -401,87 +920,40 @@ function isInlineBeaconIn(line) {
   return typeof line === "string" && (line.includes("<!--ledger-id:") || line.includes("<!--dsh-id:"));
 }
 function stripFingerprints(rawText) {
-  let text = String(rawText ?? "").replace(/^\uFEFF/, "");
-  const fmMatch = text.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
-  if (fmMatch && FP_FRONT_RE.test(fmMatch[1])) {
-    const restLines = fmMatch[1].split(/\r?\n/).filter((l) => !/^\s*(?:ledger-fp-front|dsh-fp-front):\s*/.test(l));
-    const after = text.slice(fmMatch[0].length);
-    if (restLines.length === 0) {
-      text = after;
-    } else {
-      text = `---
-${restLines.join("\n")}
----
-${after}`;
-    }
-  }
-  const lines = text.split(/\r?\n/);
-  const cleaned = [];
-  for (const line of lines) {
-    if (FP_COMMENT_RE.test(line) || FP_LEGACY_RE.test(line) || isFingerprintLinkLine(line)) {
-      continue;
-    }
-    cleaned.push(line.replace(INLINE_RE_GLOBAL, ""));
-  }
-  return cleaned.join("\n").replace(/\n+$/, "\n").replace(/^\n+/, "");
+  const src = String(rawText ?? "").replace(/^\uFEFF/, "");
+  const body = applyFingerprint3(src, void 0, { strip: true }).text;
+  return body && src.endsWith("\n") ? body + "\n" : body;
 }
-function renderFingerprintLine(f) {
-  const v = Number.isFinite(f?.v) ? f.v : FP_VERSION;
+function renderFingerprintLine2(f) {
+  const v = Number.isFinite(f?.v) ? f.v : FP_VERSION2;
   const kind = String(f?.kind ?? "");
   const project = String(f?.project ?? "");
   const key = String(f?.key ?? "-") || "-";
   const brand = resolveBrand(f?.brand);
-  if (!KIND_RE.test(kind)) throw new Error(`\u6307\u7EB9 kind \u975E\u6CD5: ${kind}`);
-  if (!PROJ_RE.test(project)) throw new Error(`\u6307\u7EB9 project \u975E\u6CD5: ${project}`);
-  if (!keyIsSafe(key)) throw new Error(`\u6307\u7EB9 key \u975E\u6CD5: ${key}`);
-  const check = identityCheck(v, kind, project, key);
-  const seal = SHA8_RE.test(String(f?.seal ?? "")) ? String(f.seal) : sha8Of("");
+  if (!KIND_RE2.test(kind)) throw new Error(`\u6307\u7EB9 kind \u975E\u6CD5: ${kind}`);
+  if (!PROJ_RE2.test(project)) throw new Error(`\u6307\u7EB9 project \u975E\u6CD5: ${project}`);
+  if (!keyIsSafe2(key)) throw new Error(`\u6307\u7EB9 key \u975E\u6CD5: ${key}`);
+  const check = identityCheck2(v, kind, project, key);
+  const seal = SHA8_RE2.test(String(f?.seal ?? "")) ? String(f.seal) : sha8Of2("");
   const tag = brand === "v3" ? "dsh-ledger-fp" : "ledger-memory-fp";
   return `<!-- ${tag}: v=${v} kind=${kind} project=${project} key=${key} check=${check} seal=${seal} -->`;
 }
 function stampFingerprint(rawText, meta) {
-  const v = Number.isFinite(meta?.v) ? meta.v : FP_VERSION;
+  const v = Number.isFinite(meta?.v) ? meta.v : FP_VERSION2;
   const kind = String(meta?.kind ?? "");
   const project = String(meta?.project ?? "");
   const encodedKey = encodeKey(meta?.key ?? "-");
   const brand = resolveBrand(meta?.brand);
-  if (!KIND_RE.test(kind)) throw new Error(`\u6307\u7EB9 kind \u975E\u6CD5: ${kind}`);
-  if (!PROJ_RE.test(project)) throw new Error(`\u6307\u7EB9 project \u975E\u6CD5: ${project}`);
-  if (!keyIsSafe(encodedKey)) throw new Error(`\u6307\u7EB9 key \u975E\u6CD5: ${encodedKey}`);
-  const body = stripFingerprints(rawText);
-  const check = identityCheck(v, kind, project, encodedKey);
-  const seal = sha8Of(body);
-  const fields = `v=${v} kind=${kind} project=${project} key=${encodedKey} check=${check} seal=${seal}`;
-  const inlinePrefix = brand === "v3" ? "dsh-id" : "ledger-id";
-  const frontKey = brand === "v3" ? "dsh-fp-front" : "ledger-fp-front";
-  const linkKey = brand === "v3" ? "dsh-fp-link" : "ledger-fp-link";
-  const linkTag = brand === "v3" ? "dsh-ledger-fp" : "ledger-memory-fp";
-  const bodyLines = body.split("\n");
-  let beaconPlaced = false;
-  for (let i = 0; i < bodyLines.length; i++) {
-    if (bodyLines[i].trim() !== "" && !bodyLines[i].startsWith("---")) {
-      bodyLines[i] = `${bodyLines[i]} <!--${inlinePrefix}:${project}:${encodedKey}-->`;
-      beaconPlaced = true;
-      break;
-    }
-  }
-  const bodyWithBeacon = bodyLines.join("\n").replace(/\n+$/, "");
-  const frontmatter = `---
-${frontKey}: ${fields}
----`;
-  const linkLine = `[${linkKey}]: ${linkTag} ${fields}`;
-  if (!beaconPlaced) {
-    return `${frontmatter}
-${renderFingerprintLine({ v, kind, project, key: encodedKey, seal, brand })}
-
-${linkLine}
-`;
-  }
-  return `${frontmatter}
-${bodyWithBeacon}
-
-${linkLine}
-`;
+  if (!KIND_RE2.test(kind)) throw new Error(`\u6307\u7EB9 kind \u975E\u6CD5: ${kind}`);
+  if (!PROJ_RE2.test(project)) throw new Error(`\u6307\u7EB9 project \u975E\u6CD5: ${project}`);
+  if (!keyIsSafe2(encodedKey)) throw new Error(`\u6307\u7EB9 key \u975E\u6CD5: ${encodedKey}`);
+  const clean = stripFingerprints(rawText);
+  const yaml = clean.match(/^---\n([\s\S]*?)\n---(?:\n|$)/);
+  const body = yaml ? clean.slice(yaml[0].length) : clean;
+  const sealed = applyFingerprint3(body, { v, kind, project, key: encodedKey }, { brand }).text;
+  return yaml ? `---
+${yaml[1]}
+${sealed.slice(4)}` : sealed;
 }
 function parseMatchedFields(m, offset, source, brandToken) {
   const v = Number(m[offset]);
@@ -490,13 +962,13 @@ function parseMatchedFields(m, offset, source, brandToken) {
   const encodedKey = m[offset + 3];
   const check = m[offset + 4];
   const seal = m[offset + 5];
-  const expectedCheck = identityCheck(v, kind, project, encodedKey);
+  const expectedCheck = identityCheck2(v, kind, project, encodedKey);
   const brand = String(brandToken || "").startsWith("dsh") ? "v3" : "v4";
   return {
     v,
     kind,
     project,
-    key: decodeKey(encodedKey),
+    key: decodeKey2(encodedKey),
     encodedKey,
     check,
     seal,
@@ -508,7 +980,7 @@ function parseMatchedFields(m, offset, source, brandToken) {
 function extractFingerprint(rawText) {
   const text = String(rawText ?? "");
   const body = stripFingerprints(text);
-  const actualSeal = sha8Of(body);
+  const actualSeal = sha8Of2(body);
   const candidates = [];
   const fmMatch = text.match(FP_FRONT_RE);
   if (fmMatch) candidates.push(parseMatchedFields(fmMatch, 2, "frontmatter", fmMatch[1]));
@@ -518,10 +990,12 @@ function extractFingerprint(rawText) {
   if (commentMatch) candidates.push(parseMatchedFields(commentMatch, 2, "comment", commentMatch[1]));
   const validFull = candidates.find((c) => c.valid);
   if (validFull) {
+    const parsed = readFingerprint3(text);
+    if (!parsed.ok) return { ...validFull, valid: false, tampered: true, sealMatches: false, carriersFound: candidates.length };
     return {
       ...validFull,
-      sealMatches: validFull.seal === actualSeal,
-      carriersFound: candidates.length + (INLINE_RE.test(text) ? 1 : 0)
+      sealMatches: verifySeal2(text, parsed).ok,
+      carriersFound: candidates.length + (INLINE_RE2.test(text) ? 1 : 0)
     };
   }
   if (candidates.length > 0) {
@@ -539,7 +1013,7 @@ function extractFingerprint(rawText) {
       v: Number(legacyMatch[1]),
       kind: legacyMatch[2],
       project: legacyMatch[3],
-      key: decodeKey(legacyMatch[4]),
+      key: decodeKey2(legacyMatch[4]),
       encodedKey: legacyMatch[4],
       check: null,
       seal: legacyMatch[5],
@@ -551,13 +1025,13 @@ function extractFingerprint(rawText) {
       carriersFound: 1
     };
   }
-  const inlineMatch = text.match(INLINE_RE);
+  const inlineMatch = text.match(INLINE_RE2);
   if (inlineMatch) {
     return {
-      v: FP_VERSION,
+      v: FP_VERSION2,
       kind: "unknown",
       project: inlineMatch[2],
-      key: decodeKey(inlineMatch[3]),
+      key: decodeKey2(inlineMatch[3]),
       encodedKey: inlineMatch[3],
       check: null,
       seal: null,
@@ -577,24 +1051,24 @@ function scanFingerprints(scanRoot, expectedProjectId = null) {
   function walk(dir) {
     let entries;
     try {
-      entries = fs3.readdirSync(dir, { withFileTypes: true });
+      entries = fs5.readdirSync(dir, { withFileTypes: true });
     } catch {
       return;
     }
     for (const ent of entries) {
       if (ent.name === ".git" || ent.name === "node_modules") continue;
-      const full = path3.join(dir, ent.name);
+      const full = path5.join(dir, ent.name);
       if (!isUnderReal(scanRoot, full)) continue;
       if (ent.isDirectory()) {
         walk(full);
       } else if (ent.isFile()) {
         try {
-          const stat = fs3.statSync(full);
+          const stat = fs5.statSync(full);
           if (stat.size > 2 * 1024 * 1024) continue;
-          const text = fs3.readFileSync(full, "utf8");
+          const text = fs5.readFileSync(full, "utf8");
           const fp = extractFingerprint(text);
           if (!fp) continue;
-          const rel = path3.relative(scanRoot, full).replace(/\\/g, "/");
+          const rel = path5.relative(scanRoot, full).replace(/\\/g, "/");
           if (!fp.valid) {
             rejected.push({ path: rel, reason: "check_mismatch", fp });
             continue;
@@ -616,15 +1090,15 @@ function stampFileIfInMemoryRoot(memoryRoot, filePath, meta) {
   if (!isUnderReal(memoryRoot, filePath)) {
     throw new Error(`\u5B89\u5168\u62D2\u7EDD\uFF1A\u76EE\u6807\u6587\u4EF6\u4E0D\u5728\u8BB0\u5FC6\u76EE\u5F55\u5185 (${filePath})`);
   }
-  const raw = fs3.existsSync(filePath) ? fs3.readFileSync(filePath, "utf8") : "";
+  const raw = fs5.existsSync(filePath) ? fs5.readFileSync(filePath, "utf8") : "";
   const stamped = stampFingerprint(raw, meta);
   writeFileAtomic(filePath, stamped);
   return stamped;
 }
 
 // packages/core/src/manifest-mirror.js
-import fs4 from "node:fs";
-import path4 from "node:path";
+import fs6 from "node:fs";
+import path6 from "node:path";
 var MANIFEST_MIRROR_NAME = MANIFEST_FILE_V4;
 function cleanManifestForDisk(manifest) {
   const copy = { ...manifest };
@@ -634,17 +1108,17 @@ function cleanManifestForDisk(manifest) {
 function manifestMirrorPath(projectRoot, manifest) {
   if (!manifest?.memoryRoot) return null;
   const root = resolveRealSafe(projectRoot);
-  const memDir = path4.join(root, manifest.memoryRoot);
+  const memDir = path6.join(root, manifest.memoryRoot);
   if (!isUnderReal(root, memDir)) return null;
   const fileName = manifestFileNameOf(manifest, root);
-  const mirrorAbs = path4.join(memDir, fileName);
+  const mirrorAbs = path6.join(memDir, fileName);
   if (!isUnderReal(memDir, mirrorAbs)) return null;
   return mirrorAbs;
 }
 function writeManifestSynced(projectRoot, manifest) {
   const root = resolveRealSafe(projectRoot);
   const fileName = manifestFileNameOf(manifest, root);
-  const rootPath = path4.join(root, fileName);
+  const rootPath = path6.join(root, fileName);
   const serialized = JSON.stringify(cleanManifestForDisk(manifest), null, 2) + "\n";
   writeFileAtomic(rootPath, serialized);
   const mirrorPath = manifestMirrorPath(root, { ...manifest, _manifestFile: fileName });
@@ -652,7 +1126,7 @@ function writeManifestSynced(projectRoot, manifest) {
     return { ok: true, fileName, rootPath, mirrorPath: null, mirrorSynced: false, mirrorSkipped: true };
   }
   try {
-    ensureDir(path4.dirname(mirrorPath));
+    ensureDir(path6.dirname(mirrorPath));
     writeFileAtomic(mirrorPath, serialized);
     return { ok: true, fileName, rootPath, mirrorPath, mirrorSynced: true, mirrorFailed: false };
   } catch (err) {
@@ -670,7 +1144,7 @@ function writeManifestSynced(projectRoot, manifest) {
 function verifyManifestMirror(projectRoot, manifest) {
   const root = resolveRealSafe(projectRoot);
   const fileName = manifestFileNameOf(manifest, root);
-  const rootPath = path4.join(root, fileName);
+  const rootPath = path6.join(root, fileName);
   const mirrorPath = manifestMirrorPath(root, { ...manifest, _manifestFile: fileName });
   if (!mirrorPath) return { applicable: false, inSync: true, fileName };
   const rootText = readTextSafe(rootPath);
@@ -690,57 +1164,20 @@ function verifyManifestMirror(projectRoot, manifest) {
 function syncManifestMirror(projectRoot, manifest) {
   const root = resolveRealSafe(projectRoot);
   const fileName = manifestFileNameOf(manifest, root);
-  const rootPath = path4.join(root, fileName);
+  const rootPath = path6.join(root, fileName);
   const mirrorPath = manifestMirrorPath(root, { ...manifest, _manifestFile: fileName });
-  if (!mirrorPath || !fs4.existsSync(rootPath)) {
+  if (!mirrorPath || !fs6.existsSync(rootPath)) {
     return { ok: false, skipped: true };
   }
-  const rootText = fs4.readFileSync(rootPath, "utf8");
-  ensureDir(path4.dirname(mirrorPath));
+  const rootText = fs6.readFileSync(rootPath, "utf8");
+  ensureDir(path6.dirname(mirrorPath));
   writeFileAtomic(mirrorPath, rootText);
   return { ok: true, fileName, mirrorPath };
 }
 
-// packages/core/src/backup.js
-import fs5 from "node:fs";
-import path5 from "node:path";
-var BACKUP_DIR = "_backup";
-var HOT_FILES = /* @__PURE__ */ new Set(["LEDGER.md", "JOURNAL.md", "PRINCIPLES.md"]);
-function isHotFile(filePath) {
-  return HOT_FILES.has(path5.basename(String(filePath || "")));
-}
-function backupPathOf(memoryRoot, targetFilePath, kindLabel = "") {
-  const baseName = path5.basename(String(targetFilePath || ""));
-  const bakName = isHotFile(baseName) ? `${baseName}.bak` : `${kindLabel ? `${kindLabel}-` : ""}${baseName}.bak`;
-  const dir = path5.join(memoryRoot, BACKUP_DIR);
-  const abs = path5.join(dir, bakName);
-  if (!isUnderReal(memoryRoot, abs)) {
-    throw new Error(`\u5B89\u5168\u62D2\u7EDD\uFF1A\u5907\u4EFD\u8DEF\u5F84\u8D8A\u754C (${abs})`);
-  }
-  return abs;
-}
-function backupBeforeWrite(memoryRoot, targetFilePath, kindLabel = "") {
-  try {
-    if (!targetFilePath || !fs5.existsSync(targetFilePath)) {
-      return { ok: true, skipped: true };
-    }
-    const prev = fs5.readFileSync(targetFilePath, "utf8");
-    const bakPath = backupPathOf(memoryRoot, targetFilePath, kindLabel);
-    ensureDir(path5.dirname(bakPath));
-    writeFileAtomic(bakPath, prev);
-    return { ok: true, skipped: false, backupPath: bakPath };
-  } catch (err) {
-    return { ok: false, error: String(err?.message || err) };
-  }
-}
-function readBackup(memoryRoot, targetFilePath, kindLabel = "") {
-  const bakPath = backupPathOf(memoryRoot, targetFilePath, kindLabel);
-  return readTextSafe(bakPath);
-}
-
 // packages/core/src/memory-role-guard.js
-import fs6 from "node:fs";
-import path6 from "node:path";
+import fs7 from "node:fs";
+import path7 from "node:path";
 var CORE_ROLES = ["active", "decisions", "journal", "goals", "lessons", "principles"];
 function roleTargetsOf(memoryRoot, manifest) {
   return {
@@ -757,7 +1194,7 @@ function refuseMemoryRoleCollision(memoryRoot, manifest, targetKind, targetAbs, 
     return { ok: false, status: 403, reason: "\u5B89\u5168\u62D2\u7EDD\uFF1A\u76EE\u6807\u8D85\u51FA\u8BB0\u5FC6\u76EE\u5F55\u8FB9\u754C\u3002" };
   }
   try {
-    if (fs6.lstatSync(targetAbs).isSymbolicLink()) {
+    if (fs7.lstatSync(targetAbs).isSymbolicLink()) {
       return { ok: false, status: 403, reason: "\u5B89\u5168\u62D2\u7EDD\uFF1A\u4E0D\u5141\u8BB8\u901A\u8FC7\u7B26\u53F7\u94FE\u63A5\u8BFB\u5199\u8BB0\u5FC6\u6587\u4EF6\u3002" };
     }
   } catch (err) {
@@ -771,7 +1208,7 @@ function refuseMemoryRoleCollision(memoryRoot, manifest, targetKind, targetAbs, 
     if (role === targetKind) continue;
     const spec = targets[role];
     if (spec.dir) {
-      const otherDirAbs = resolveRealSafe(path6.join(memoryRoot, spec.dir));
+      const otherDirAbs = resolveRealSafe(path7.join(memoryRoot, spec.dir));
       if (isUnderReal(otherDirAbs, targetAbs) && normalizePathKey(otherDirAbs) !== normalizePathKey(memoryRoot)) {
         return {
           ok: false,
@@ -781,7 +1218,7 @@ function refuseMemoryRoleCollision(memoryRoot, manifest, targetKind, targetAbs, 
       }
     }
     if (spec.file) {
-      const otherFileAbs = resolveRealSafe(path6.join(memoryRoot, spec.file));
+      const otherFileAbs = resolveRealSafe(path7.join(memoryRoot, spec.file));
       if (normalizePathKey(otherFileAbs) === targetKey) {
         return {
           ok: false,
@@ -791,10 +1228,10 @@ function refuseMemoryRoleCollision(memoryRoot, manifest, targetKind, targetAbs, 
       }
     }
   }
-  const conventionalPrinciples = path6.join(memoryRoot, "PRINCIPLES.md");
+  const conventionalPrinciples = path7.join(memoryRoot, "PRINCIPLES.md");
   let principlesPresent = false;
   try {
-    fs6.lstatSync(conventionalPrinciples);
+    fs7.lstatSync(conventionalPrinciples);
     principlesPresent = true;
   } catch {
     principlesPresent = false;
@@ -809,15 +1246,15 @@ function refuseMemoryRoleCollision(memoryRoot, manifest, targetKind, targetAbs, 
 }
 
 // packages/core/src/principle-guard.js
-import path10 from "node:path";
+import path11 from "node:path";
 
 // packages/core/src/project.js
-import fs8 from "node:fs";
-import path9 from "node:path";
+import fs9 from "node:fs";
+import path10 from "node:path";
 import os3 from "node:os";
 
 // packages/core/src/settings.js
-import path7 from "node:path";
+import path8 from "node:path";
 var PRECEDENCE_PANEL = "panel";
 var PRECEDENCE_PROJECT = "project";
 var MODE_SURGICAL = "surgical";
@@ -838,13 +1275,13 @@ var PLATFORM_SETTING_PROFILES = {
     id: "codex",
     name: "OpenAI Codex CLI",
     badge: "MCP \u6865\u63A5 + hooks.json \u538B\u7F29\u4E0E\u963B\u65AD",
-    mechanism: "\u901A\u8FC7 config.toml \u6302\u8F7D\u672C\u5730 MCP \u4E0E hooks.json \u751F\u547D\u5468\u671F\u94A9\u5B50\uFF08PreToolUse \u9000\u51FA\u7801 2 \u7269\u7406\u963B\u65AD\u5199\u539F\u5219\u3001PreCompact/PostCompact \u538B\u7F29\u524D\u540E\u9AD8\u4FDD\u771F\u91CD\u6CE8\uFF09\u3002"
+    mechanism: "\u901A\u8FC7 config.toml \u6302\u8F7D\u672C\u5730 MCP \u4E0E hooks.json \u751F\u547D\u5468\u671F\u94A9\u5B50\u3002PreToolUse \u9000\u51FA\u7801 2 \u963B\u65AD\u5199\u539F\u5219\uFF0C\u538B\u524D\u56FA\u5316\uFF0C\u538B\u540E\u5728\u4E0B\u4E00\u4E2A\u53EF\u6CE8\u5165\u4E8B\u4EF6\u6062\u590D\u3002"
   },
   pi: {
     id: "pi",
     name: "Pi Coding Agent",
     badge: "\u539F\u751F TypeScript Extension",
-    mechanism: "\u901A\u8FC7\u8FDB\u7A0B\u5185 TypeScript \u6269\u5C55\u539F\u751F\u6CE8\u518C\u53F0\u8D26\u5DE5\u5177\u4E0E /ledger \u547D\u4EE4\uFF0C\u4EE5 tool_call \u94A9\u5B50\u7269\u7406\u963B\u65AD\u539F\u5219\u6539\u5199\u5E76\u4E0E\u8BB0\u5FC6\u67A2\u7EBD\u5F02\u6B65\u534F\u540C\u3002"
+    mechanism: "\u901A\u8FC7\u8FDB\u7A0B\u5185 TypeScript \u6269\u5C55\u6CE8\u518C 23 \u4E2A\u53F0\u8D26\u5DE5\u5177\u4E0E /ledger \u547D\u4EE4\uFF0C\u4F7F\u7528\u539F\u751F\u6D88\u606F\u3001\u538B\u7F29\u4E8B\u4EF6\u548C\u6536\u5C3E\u4E8B\u4EF6\u6062\u590D\u8BB0\u5FC6\uFF0C\u62E6\u622A\u8BEF\u6539\u539F\u5219\u3002"
   },
   opencode: {
     id: "opencode",
@@ -1646,12 +2083,12 @@ var SETTING_SPECS = [
     key: "stopRecoveryGate",
     page: "exclusive",
     group: "agy-hook",
-    platforms: ["antigravity", "codex"],
+    platforms: ["antigravity", "codex", "pi"],
     exclusive: true,
     kind: "boolean",
-    label: "Stop Hook \u6536\u5C3E\u9632\u6F0F\u5F3A\u8FFD\u56DE",
+    label: "\u56DE\u5408\u6536\u5C3E\u9632\u6F0F\u8FFD\u56DE",
     default: true,
-    hint: "\u3010Hook \u5E73\u53F0\u4E13\u5C5E\u3011\u672C\u56DE\u5408\u6539\u8FC7\u4EE3\u7801\u6587\u4EF6\u5374\u672A\u843D\u76D8\u53F0\u8D26\u65F6\uFF0C\u7531 Stop \u94A9\u5B50\u81EA\u52A8\u8FFD\u56DE\u4E00\u6B21\u5B8C\u6210\u540C\u6B65\u3002"
+    hint: "\u672C\u56DE\u5408\u6539\u8FC7\u4EE3\u7801\u6587\u4EF6\u5374\u672A\u843D\u76D8\u53F0\u8D26\u65F6\uFF0C\u4F7F\u7528\u5BBF\u4E3B\u7684 Stop \u6216 Pi \u6536\u5C3E\u4E8B\u4EF6\u63D0\u9192\u8865\u8BB0\u3002"
   },
   {
     key: "enableTailFocus",
@@ -1703,7 +2140,7 @@ var SETTING_SPECS = [
     kind: "boolean",
     label: "PreCompact \u538B\u7F29\u524D\u81EA\u52A8\u56FA\u5316\u9010\u5B57\u80F6\u56CA",
     default: true,
-    hint: "\u3010Codex \u4E13\u5C5E\u3011\u5728 Codex \u89E6\u53D1\u538B\u7F29\u524D\u81EA\u52A8\u843D\u76D8 V4/V3 \u9010\u5B57\u80F6\u56CA\u4E0E\u88AB\u538B\u6BB5\u8DEF\u6807\u3002"
+    hint: "\u3010Codex \u4E13\u5C5E\u3011\u5728 Codex \u89E6\u53D1\u538B\u7F29\u524D\u9884\u5B58\u9010\u5B57\u80F6\u56CA\uFF1B\u53EA\u6709\u786E\u8BA4\u538B\u7F29\u5B8C\u6210\u540E\u624D\u63A8\u8FDB\u5468\u671F\u3002"
   },
   {
     key: "codexPostCompactReinject",
@@ -1714,7 +2151,7 @@ var SETTING_SPECS = [
     kind: "boolean",
     label: "PostCompact \u538B\u7F29\u540E\u81EA\u52A8\u9AD8\u4FDD\u771F\u91CD\u6CE8",
     default: true,
-    hint: "\u3010Codex \u4E13\u5C5E\u3011\u5728 Codex \u538B\u7F29\u5B8C\u6210\u540E\u7ACB\u523B\u5C06\u53F0\u8D26\u4E0E\u672B\u5C3E\u7126\u70B9\u63A8\u56DE\u4E0A\u4E0B\u6587\u3002"
+    hint: "\u3010Codex \u4E13\u5C5E\u3011PostCompact \u53EA\u767B\u8BB0\u5F85\u6062\u590D\uFF1B\u5728 SessionStart(compact) \u6216\u540E\u7EED\u53EF\u6CE8\u5165\u4E8B\u4EF6\u91CD\u6CE8\u53F0\u8D26\u4E0E\u53EF\u7528\u80F6\u56CA\u3002"
   },
   // ══════════════════════════════════════════════════════════════════════
   // 五、Pi Coding Agent 专属项
@@ -1800,21 +2237,21 @@ var SETTING_SPECS = [
   }
 ];
 function settingsDirPath() {
-  const dir = path7.join(getPluginDataDir(), "settings");
+  const dir = path8.join(getPluginDataDir(), "settings");
   ensureDir(dir);
   return dir;
 }
 function legacyGlobalSettingsPath() {
-  return path7.join(getPluginDataDir(), "panel-settings.json");
+  return path8.join(getPluginDataDir(), "panel-settings.json");
 }
 function platformSettingsFilePath(platform = "antigravity") {
   const safe = String(platform || "antigravity").toLowerCase().replace(/[^a-z0-9_-]/g, "");
-  return path7.join(settingsDirPath(), `${safe || "antigravity"}.json`);
+  return path8.join(settingsDirPath(), `${safe || "antigravity"}.json`);
 }
 function getBroadcastPath(platform = null) {
-  if (!platform) return path7.join(getPluginDataDir(), "settings-broadcast.json");
+  if (!platform) return path8.join(getPluginDataDir(), "settings-broadcast.json");
   const safe = String(platform).toLowerCase().replace(/[^a-z0-9_-]/g, "");
-  return path7.join(settingsDirPath(), `broadcast-${safe}.json`);
+  return path8.join(settingsDirPath(), `broadcast-${safe}.json`);
 }
 function getSettingSpecsForPlatform(platform = "dsh") {
   const p = String(platform || "dsh").toLowerCase();
@@ -2031,9 +2468,9 @@ function resolveEffectiveSettings(manifest = null, panelSettings = null, platfor
 }
 
 // packages/core/src/logs-capsule.js
-import fs7 from "node:fs";
+import fs8 from "node:fs";
 import os2 from "node:os";
-import path8 from "node:path";
+import path9 from "node:path";
 var LOG_LEVELS = ["L0", "L1", "L2", "L3", "L4"];
 var LOG_LEVEL_FILES = {
   L0: "L0-milestones.md",
@@ -2077,23 +2514,25 @@ function flattenOneLine(text, maxChars = 0) {
 }
 function resolveLogTargetFile(logDir, fileKey, now, weekMode = "month") {
   const period = getArchiveSubdir(now, weekMode);
-  const periodDir = path8.join(logDir, period);
+  const periodDir = path9.join(logDir, period);
   ensureDir(periodDir);
   const base = LOG_LEVEL_FILES[fileKey] || LOG_LEVEL_FILES.L0;
   for (let n = 1; n <= LOG_SHARD_MAX_COUNT; n++) {
-    const abs = path8.join(periodDir, shardFileName(base, n));
+    const abs = path9.join(periodDir, shardFileName(base, n));
     let size = 0;
     try {
-      size = fs7.statSync(abs).size;
+      size = fs8.statSync(abs).size;
     } catch {
       size = 0;
     }
     if (size < LOG_SHARD_MAX_BYTES) return abs;
   }
-  return path8.join(periodDir, shardFileName(base, LOG_SHARD_MAX_COUNT));
+  return path9.join(periodDir, shardFileName(base, LOG_SHARD_MAX_COUNT));
 }
 function formatDshLogLine(level, timeStr, record = {}, settings = {}) {
-  const shortSid = record.conversationId ? String(record.conversationId).slice(0, 8) : "";
+  const shortSid = String(record.conversationId || "").replace(/^(antigravity|codex|pi|opencode|dsh):/, "").slice(0, 8);
+  const platform = String(record.platform || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32);
+  const eventTag = (kind) => [kind, platform, shortSid].filter(Boolean).join(":");
   const briefMax = Number(settings?.logBriefChars) || 160;
   const userMax = Number(settings?.userMsgMaxChars) || 2e3;
   if (level === "L1") {
@@ -2106,16 +2545,16 @@ function formatDshLogLine(level, timeStr, record = {}, settings = {}) {
     return `- ${timeStr} (${kindTag}) ${parts.filter(Boolean).join(" \uFF5C ")}`;
   }
   if (level === "L4") {
-    const tag2 = shortSid ? `user:${shortSid}` : "user";
+    const tag2 = eventTag("user");
     return `- ${timeStr} (${tag2}) ${flattenOneLine(record.userInput || record.text || "", userMax)}`;
   }
   if (level === "L2") {
     const op = record.op || "access";
-    const tag2 = shortSid ? `${op}:${shortSid}` : op;
+    const tag2 = eventTag(op);
     return `- ${timeStr} (${tag2}) ${flattenOneLine(`${record.file || ""} [${record.tool || ""}]`, briefMax)}`;
   }
   if (level === "L3") {
-    const tag2 = shortSid ? `tool:${shortSid}` : "tool";
+    const tag2 = eventTag("tool");
     const errPart = record.error ? ` [ERR: ${record.error}]` : "";
     return `- ${timeStr} (${tag2}) ${flattenOneLine(`${record.tool || ""}${errPart}`, briefMax)}`;
   }
@@ -2131,8 +2570,9 @@ function parseDshLogLine(level, rawLine, sourceFile = "") {
   const kind = (m[2] || "").trim();
   const text = (m[3] || "").trim();
   const ts = Date.parse(time.replace(" ", "T")) || 0;
-  const sidMatch = kind.match(/:([A-Za-z0-9_-]{4,})$/);
+  const sidMatch = kind.match(/:([A-Za-z0-9_-]+)$/);
   const conversationId = sidMatch ? sidMatch[1] : void 0;
+  const platform = kind.match(/:(antigravity|codex|pi|opencode|dsh):[^:]+$/)?.[1];
   let summary = text;
   let nextStep = "";
   if (level === "L1") {
@@ -2143,7 +2583,7 @@ function parseDshLogLine(level, rawLine, sourceFile = "") {
     }
   }
   const subKind = sourceFile.toLowerCase().includes("ledger-changes") ? "audit" : level === "L0" ? "milestone" : void 0;
-  return { ts, time, level, subKind, kind, conversationId, text, summary, nextStep, raw: rawLine };
+  return { ts, time, level, subKind, kind, conversationId, platform, text, summary, nextStep, raw: rawLine };
 }
 function isAuditL0Action(record = {}) {
   if (record.audit === true) return true;
@@ -2155,7 +2595,7 @@ function appendActivityLog(projectRoot, level, record = {}) {
     if (!LOG_LEVELS.includes(level)) return { ok: false, skipped: "invalid_level" };
     const manifest = readManifest(projectRoot);
     if (!manifest) return { ok: false, skipped: "no_manifest" };
-    const settings = resolveEffectiveSettings(manifest);
+    const settings = resolveEffectiveSettings(manifest, null, record.platform);
     if (!settings.logLevels?.[level]) return { ok: true, skipped: "level_disabled" };
     const paths = resolveProjectPaths(projectRoot, manifest);
     ensureDir(paths.logDir);
@@ -2164,9 +2604,9 @@ function appendActivityLog(projectRoot, level, record = {}) {
     const fileKey = level === "L0" && isAuditL0Action(record) ? "L0_AUDIT" : level;
     const filePath = resolveLogTargetFile(paths.logDir, fileKey, now, manifest.archiveWeekMode || "month");
     const line = formatDshLogLine(level, timeStr, record, settings);
-    const needsHeader = !fs7.existsSync(filePath) || fs7.statSync(filePath).size === 0;
+    const needsHeader = !fs8.existsSync(filePath) || fs8.statSync(filePath).size === 0;
     const prefix = needsHeader ? LOG_HEADERS[fileKey] || "" : "";
-    fs7.appendFileSync(filePath, `${prefix}${line}
+    fs8.appendFileSync(filePath, `${prefix}${line}
 `, "utf8");
     const entry = {
       ts: now.getTime(),
@@ -2189,12 +2629,12 @@ function collectLogFilesRecursive(dir, targetLevels, filePrefixFilter = null) {
   function walk(d) {
     let entries;
     try {
-      entries = fs7.readdirSync(d, { withFileTypes: true });
+      entries = fs8.readdirSync(d, { withFileTypes: true });
     } catch {
       return;
     }
     for (const ent of entries) {
-      const full = path8.join(d, ent.name);
+      const full = path9.join(d, ent.name);
       if (ent.isDirectory()) {
         if (ent.name === "capsules") continue;
         walk(full);
@@ -2218,7 +2658,7 @@ function queryActivityLogs(projectRoot, { level = "all", view = null, limit = nu
   if (!manifest) return { ok: false, items: [], error: "\u9879\u76EE\u5C1A\u672A\u521D\u59CB\u5316\u53F0\u8D26\u3002" };
   const paths = resolveProjectPaths(projectRoot, manifest);
   const settings = resolveEffectiveSettings(manifest);
-  if (!fs7.existsSync(paths.logDir)) {
+  if (!fs8.existsSync(paths.logDir)) {
     return { ok: true, count: 0, totalMatched: 0, items: [], nextCursor: null, hasMore: false };
   }
   let targetLevels = level === "all" ? LOG_LEVELS : [String(level).toUpperCase()];
@@ -2230,13 +2670,14 @@ function queryActivityLogs(projectRoot, { level = "all", view = null, limit = nu
   const files = collectLogFilesRecursive(paths.logDir, targetLevels, filePrefixFilter);
   const items = [];
   const q = String(query || "").trim().toLowerCase();
-  const shortCid = conversationId ? String(conversationId).slice(0, 8) : null;
+  const platform = String(conversationId || "").match(/^(antigravity|codex|pi|opencode|dsh):/)?.[1];
+  const shortCid = conversationId ? String(conversationId).slice(platform ? platform.length + 1 : 0).slice(0, 8) : null;
   const defaultLimit = Number(settings.logDefaultLimit) || 30;
   const pageSize = Math.max(1, Math.min(200, Number(limit) || defaultLimit));
   const offset = Math.max(0, Number(cursor) || 0);
   const scanCap = Math.min(4e3, offset + pageSize * 3 + 200);
   for (const file of files) {
-    const lines = fs7.readFileSync(file.abs, "utf8").split(/\r?\n/).filter(Boolean).reverse();
+    const lines = fs8.readFileSync(file.abs, "utf8").split(/\r?\n/).filter(Boolean).reverse();
     for (const line of lines) {
       let obj = null;
       if (file.ext === "jsonl") {
@@ -2250,6 +2691,7 @@ function queryActivityLogs(projectRoot, { level = "all", view = null, limit = nu
         obj = parseDshLogLine(file.level, line, file.name);
       }
       if (!obj) continue;
+      if (platform && obj.platform && platform !== obj.platform) continue;
       if (conversationId && obj.conversationId) {
         if (obj.conversationId !== conversationId && obj.conversationId !== shortCid) continue;
       }
@@ -2307,26 +2749,26 @@ function getLatestActivityTimestampMs(projectRoot) {
   }
 }
 function capsuleDir() {
-  const dir = path8.join(getPluginDataDir(), "capsules");
+  const dir = path9.join(getPluginDataDir(), "capsules");
   ensureDir(dir);
   return dir;
 }
 function capsuleFilePath(conversationId) {
   const safeId = String(conversationId || "default").replace(/[^a-zA-Z0-9_-]/g, "_");
-  return path8.join(capsuleDir(), `${safeId}.json`);
+  return path9.join(capsuleDir(), `${safeId}.json`);
 }
 function pruneCapsuleStoreSessions(maxSessions = 40) {
   const limit = Math.max(1, Number(maxSessions) || 40);
   try {
     const dir = capsuleDir();
-    const files = fs7.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith(".json")).map((e) => {
-      const abs = path8.join(dir, e.name);
-      return { abs, mtimeMs: fs7.statSync(abs).mtimeMs };
+    const files = fs8.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith(".json")).map((e) => {
+      const abs = path9.join(dir, e.name);
+      return { abs, mtimeMs: fs8.statSync(abs).mtimeMs };
     }).sort((a, b) => b.mtimeMs - a.mtimeMs);
     if (files.length > limit) {
       for (const stale of files.slice(limit)) {
         try {
-          fs7.unlinkSync(stale.abs);
+          fs8.unlinkSync(stale.abs);
         } catch {
         }
       }
@@ -2452,59 +2894,46 @@ function isPrecededByManualCompact(parsedEvents, idx) {
   return false;
 }
 function resolveTranscriptPath(conversationId = null, explicitPath = null) {
-  if (explicitPath && fs7.existsSync(explicitPath)) return explicitPath;
+  if (explicitPath) return fs8.existsSync(explicitPath) ? explicitPath : null;
   if (conversationId) {
     const cap = loadCapsule(conversationId);
-    if (cap?.transcriptPath && fs7.existsSync(cap.transcriptPath)) {
+    if (cap?.transcriptPath && fs8.existsSync(cap.transcriptPath)) {
       return cap.transcriptPath;
     }
-    const candidate = path8.join(
+    const rawId = String(conversationId).replace(/^antigravity:/, "");
+    if (!/^[a-z0-9_-]+$/i.test(rawId) || process.env.LEDGER_MEMORY_ISOLATE_LEGACY === "1") return null;
+    const candidate = path9.join(
       os2.homedir(),
       ".gemini",
       "antigravity",
       "brain",
-      String(conversationId),
+      rawId,
       ".system_generated",
       "logs",
       "transcript.jsonl"
     );
-    if (fs7.existsSync(candidate)) return candidate;
+    if (fs8.existsSync(candidate)) return candidate;
   }
-  const brainDir = path8.join(os2.homedir(), ".gemini", "antigravity", "brain");
-  if (!fs7.existsSync(brainDir)) return null;
-  try {
-    let bestPath = null;
-    let bestMtime = 0;
-    for (const ent of fs7.readdirSync(brainDir, { withFileTypes: true })) {
-      if (!ent.isDirectory()) continue;
-      const p = path8.join(brainDir, ent.name, ".system_generated", "logs", "transcript.jsonl");
-      if (!fs7.existsSync(p)) continue;
-      const mtime = fs7.statSync(p).mtimeMs;
-      if (mtime > bestMtime) {
-        bestMtime = mtime;
-        bestPath = p;
-      }
-    }
-    return bestPath;
-  } catch {
-    return null;
-  }
+  return null;
 }
 function detectActualCompactionLimit({ modelWindowTokens = 1e6 } = {}) {
-  const brainDir = path8.join(os2.homedir(), ".gemini", "antigravity", "brain");
+  if (process.env.LEDGER_MEMORY_ISOLATE_LEGACY === "1") {
+    return { limitTokens: modelWindowTokens, source: "model-window-default", maxObservedTokens: 0 };
+  }
+  const brainDir = path9.join(os2.homedir(), ".gemini", "antigravity", "brain");
   let binaryMtime = 0;
   let binarySize = 0;
   try {
-    const lsPath = path8.join(
-      process.env.LOCALAPPDATA || path8.join(os2.homedir(), "AppData", "Local"),
+    const lsPath = path9.join(
+      process.env.LOCALAPPDATA || path9.join(os2.homedir(), "AppData", "Local"),
       "Programs",
       "antigravity",
       "resources",
       "bin",
       "language_server.exe"
     );
-    if (fs7.existsSync(lsPath)) {
-      const st = fs7.statSync(lsPath);
+    if (fs8.existsSync(lsPath)) {
+      const st = fs8.statSync(lsPath);
       binaryMtime = st.mtimeMs;
       binarySize = st.size;
     }
@@ -2512,11 +2941,11 @@ function detectActualCompactionLimit({ modelWindowTokens = 1e6 } = {}) {
   }
   let patchManifestLimit = 0;
   try {
-    const patchesDir = path8.join(os2.homedir(), ".gemini", "agy-patches");
-    if (binarySize > 0 && fs7.existsSync(patchesDir)) {
-      const files = fs7.readdirSync(patchesDir, { withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith(".json") && e.name.toLowerCase().includes("language_server")).map((e) => {
-        const full = path8.join(patchesDir, e.name);
-        return { full, mtime: fs7.statSync(full).mtimeMs };
+    const patchesDir = path9.join(os2.homedir(), ".gemini", "agy-patches");
+    if (binarySize > 0 && fs8.existsSync(patchesDir)) {
+      const files = fs8.readdirSync(patchesDir, { withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith(".json") && e.name.toLowerCase().includes("language_server")).map((e) => {
+        const full = path9.join(patchesDir, e.name);
+        return { full, mtime: fs8.statSync(full).mtimeMs };
       }).sort((a, b) => b.mtime - a.mtime);
       for (const f of files) {
         const m = readJsonSafe(f.full, null);
@@ -2532,16 +2961,16 @@ function detectActualCompactionLimit({ modelWindowTokens = 1e6 } = {}) {
   }
   let observedAutoCheckpointLimit = 0;
   let maxObservedTokens = 0;
-  if (fs7.existsSync(brainDir)) {
+  if (fs8.existsSync(brainDir)) {
     try {
-      for (const ent of fs7.readdirSync(brainDir, { withFileTypes: true })) {
+      for (const ent of fs8.readdirSync(brainDir, { withFileTypes: true })) {
         if (!ent.isDirectory()) continue;
-        const p = path8.join(brainDir, ent.name, ".system_generated", "logs", "transcript.jsonl");
-        if (!fs7.existsSync(p)) continue;
-        const stat = fs7.statSync(p);
+        const p = path9.join(brainDir, ent.name, ".system_generated", "logs", "transcript.jsonl");
+        if (!fs8.existsSync(p)) continue;
+        const stat = fs8.statSync(p);
         if (binaryMtime > 0 && stat.mtimeMs < binaryMtime) continue;
         const parsed = [];
-        for (const line of fs7.readFileSync(p, "utf8").split(/\r?\n/)) {
+        for (const line of fs8.readFileSync(p, "utf8").split(/\r?\n/)) {
           if (!line) continue;
           try {
             parsed.push(JSON.parse(line));
@@ -2593,12 +3022,12 @@ function detectActualCompactionLimit({ modelWindowTokens = 1e6 } = {}) {
   };
 }
 function estimateTranscriptPressure(transcriptPath, estimatedContextChars = 4e5, { compactionLimitTokens = null, modelWindowTokens = 1e6 } = {}) {
-  if (!transcriptPath || !fs7.existsSync(transcriptPath)) {
+  if (!transcriptPath || !fs8.existsSync(transcriptPath)) {
     return { available: false, totalChars: 0, stepCount: 0, ratio: 0 };
   }
   try {
-    const stat = fs7.statSync(transcriptPath);
-    const raw = fs7.readFileSync(transcriptPath, "utf8");
+    const stat = fs8.statSync(transcriptPath);
+    const raw = fs8.readFileSync(transcriptPath, "utf8");
     const lines = raw.split(/\r?\n/).filter(Boolean);
     const parsed = [];
     for (const line of lines) {
@@ -2621,13 +3050,15 @@ function estimateTranscriptPressure(transcriptPath, estimatedContextChars = 4e5,
     let lastTurnStepIndex = null;
     let cumulativeInputTokens = 0;
     let cumulativeOutputTokens = 0;
+    let hasOutputUsage = false;
     let cumulativeCacheReadTokens = 0;
     let hasTokenMetrics = false;
     for (let i = 0; i < parsed.length; i++) {
       const obj = parsed[i];
-      if (Number.isFinite(obj.step_index)) lastStepIdx = Math.max(lastStepIdx, obj.step_index);
+      if (!obj || typeof obj !== "object") continue;
+      lastStepIdx = Math.max(lastStepIdx, Number.isFinite(obj.step_index) ? obj.step_index : i);
       const typeStr = String(obj.type || "").toLowerCase();
-      const isCp = typeStr.includes("compact") || typeStr === "checkpoint" || obj.source === "SYSTEM" && String(obj.content || "").includes("Conversation compacted");
+      const isCp = !String(obj.content || "").startsWith("# Browser Session Checkpoint") && (/^(?:compact|compacted|compaction|checkpoint|context_compacted)$/.test(typeStr) || obj.source === "SYSTEM" && String(obj.content || "").includes("Conversation compacted"));
       if (isCp) {
         compactDetected = true;
         compactCount += 1;
@@ -2643,7 +3074,8 @@ function estimateTranscriptPressure(transcriptPath, estimatedContextChars = 4e5,
       }
       const inTok = Number(obj.input_tokens);
       const cacheTok = Number(obj.cache_read_tokens);
-      const outTok = Number(obj.output_tokens);
+      const outTok = Number.isSafeInteger(obj.output_tokens) && obj.output_tokens >= 0 ? obj.output_tokens : NaN;
+      if (Number.isFinite(outTok)) hasOutputUsage = true;
       if (Number.isFinite(inTok) || Number.isFinite(cacheTok) || Number.isFinite(outTok)) {
         hasTokenMetrics = true;
         const validIn = Number.isFinite(inTok) ? inTok : 0;
@@ -2693,7 +3125,7 @@ function estimateTranscriptPressure(transcriptPath, estimatedContextChars = 4e5,
         modelWindowTokens: win,
         modelWindowPercent: Number((activeContextTokens / win * 100).toFixed(1)),
         cumulativeInputTokens,
-        cumulativeOutputTokens,
+        cumulativeOutputTokens: hasOutputUsage ? cumulativeOutputTokens : null,
         cumulativeCacheReadTokens,
         ratio: Number(ratio2.toFixed(4)),
         percent: Math.round(ratio2 * 100),
@@ -2709,6 +3141,7 @@ function estimateTranscriptPressure(transcriptPath, estimatedContextChars = 4e5,
     return {
       available: true,
       mode: "chars",
+      cumulativeOutputTokens: hasOutputUsage ? cumulativeOutputTokens : null,
       transcriptPath,
       model: lastModel,
       totalChars,
@@ -2737,25 +3170,25 @@ function recallTranscript(conversationId, {
 } = {}) {
   const cap = loadCapsule(conversationId);
   const targetPath = transcriptPath || cap.transcriptPath;
-  if (!targetPath || !fs7.existsSync(targetPath)) {
+  if (!targetPath || !fs8.existsSync(targetPath)) {
     return {
       ok: false,
       error: "\u672A\u627E\u5230\u5F53\u524D\u4F1A\u8BDD\u7684 transcript.jsonl \u8F68\u8FF9\u6587\u4EF6\uFF0C\u65E0\u6CD5\u6267\u884C\u9010\u5B57\u56DE\u67E5\u3002",
       capsuleFallback: cap
     };
   }
-  const lines = fs7.readFileSync(targetPath, "utf8").split(/\r?\n/).filter(Boolean);
-  const events = [];
+  const lines = fs8.readFileSync(targetPath, "utf8").split(/\r?\n/).filter(Boolean);
+  const events2 = [];
   for (let i = 0; i < lines.length; i++) {
     try {
       const obj = JSON.parse(lines[i]);
       const seq = Number.isFinite(obj.step_index) ? obj.step_index : i;
-      events.push({ seq, ...obj });
+      events2.push({ seq, ...obj });
     } catch {
     }
   }
   if (mode === "index") {
-    const index = events.filter((e) => e.seq >= fromSeq && e.seq <= toSeq).map((e) => {
+    const index = events2.filter((e) => e.seq >= fromSeq && e.seq <= toSeq).map((e) => {
       const text = String(e.content || "");
       return {
         seq: e.seq,
@@ -2765,9 +3198,9 @@ function recallTranscript(conversationId, {
         summary: text.replace(/\r?\n/g, " ").slice(0, 120)
       };
     });
-    return { ok: true, mode: "index", totalEvents: events.length, items: index };
+    return { ok: true, mode: "index", totalEvents: events2.length, items: index };
   }
-  const selected = mode === "events" && Array.isArray(seqs) && seqs.length > 0 ? events.filter((e) => seqs.includes(e.seq)) : events.filter((e) => e.seq >= fromSeq && e.seq <= toSeq);
+  const selected = mode === "events" && Array.isArray(seqs) && seqs.length > 0 ? events2.filter((e) => seqs.includes(e.seq)) : events2.filter((e) => e.seq >= fromSeq && e.seq <= toSeq);
   const out = [];
   let usedChars = 0;
   let truncated = false;
@@ -2808,24 +3241,24 @@ var CORE_RESERVED_NAMES = /* @__PURE__ */ new Set([
   "principles"
 ]);
 function locksFilePath() {
-  return path9.join(getPluginDataDir(), "locks.json");
+  return path10.join(getPluginDataDir(), "locks.json");
 }
 function registryFilePath() {
-  return path9.join(getPluginDataDir(), "projects.json");
+  return path10.join(getPluginDataDir(), "projects.json");
 }
 function sessionContextFilePath() {
-  return path9.join(getPluginDataDir(), "session-context.json");
+  return path10.join(getPluginDataDir(), "session-context.json");
 }
 function isPluginInstallDir(dirPath) {
   if (!dirPath) return false;
   try {
     const norm = normalizePathKey(dirPath);
     const defaultInstall = normalizePathKey(
-      path9.join(os3.homedir(), ".gemini", "config", "plugins", "agy-ledger-memory")
+      path10.join(os3.homedir(), ".gemini", "config", "plugins", "agy-ledger-memory")
     );
     if (norm === defaultInstall) return true;
-    const pj = path9.join(dirPath, "plugin.json");
-    if (fs8.existsSync(pj)) {
+    const pj = path10.join(dirPath, "plugin.json");
+    if (fs9.existsSync(pj)) {
       const m = readJsonSafe(pj, null);
       if (m?.name === "agy-ledger-memory") return true;
     }
@@ -2837,12 +3270,12 @@ function recordSessionContext(conversationId, { cwd = null, workspacePaths = [],
   try {
     return withFileLock("session-context", () => {
       const store = readJsonSafe(sessionContextFilePath(), { sessions: {}, lastActive: null });
-      const cleanWs = (Array.isArray(workspacePaths) ? workspacePaths : []).filter((p) => typeof p === "string" && p.trim() && !isPluginInstallDir(p) && fs8.existsSync(p)).map((p) => resolveRealSafe(p));
-      const cleanCwd = cwd && !isPluginInstallDir(cwd) && fs8.existsSync(cwd) ? resolveRealSafe(cwd) : cleanWs[0] || null;
+      const cleanWs = (Array.isArray(workspacePaths) ? workspacePaths : []).filter((p) => typeof p === "string" && p.trim() && !isPluginInstallDir(p) && fs9.existsSync(p)).map((p) => resolveRealSafe(p));
+      const cleanCwd = cwd && !isPluginInstallDir(cwd) && fs9.existsSync(cwd) ? resolveRealSafe(cwd) : cleanWs[0] || null;
       const now = Date.now();
       const rawCid = conversationId || "default";
       const key = normalizeSessionKey(rawCid, platform);
-      const prev = store.sessions?.[key] || store.sessions?.[rawCid] || {};
+      const prev = store.sessions?.[key] || {};
       const entry = {
         conversationId: rawCid,
         sessionKey: key,
@@ -2870,8 +3303,7 @@ function getSessionContext(conversationId = null, platform = null) {
   const store = readJsonSafe(sessionContextFilePath(), { sessions: {}, lastActive: null });
   if (conversationId) {
     const key = normalizeSessionKey(conversationId, platform);
-    if (store.sessions?.[key]) return store.sessions[key];
-    if (store.sessions?.[conversationId]) return store.sessions[conversationId];
+    return store.sessions?.[key] || null;
   }
   return store.lastActive || null;
 }
@@ -2879,7 +3311,7 @@ function getKnownWorkspacePaths() {
   const store = readJsonSafe(sessionContextFilePath(), { sessions: {}, lastActive: null });
   const set = /* @__PURE__ */ new Set();
   const add = (p) => {
-    if (p && !isPluginInstallDir(p) && fs8.existsSync(p)) set.add(resolveRealSafe(p));
+    if (p && !isPluginInstallDir(p) && fs9.existsSync(p)) set.add(resolveRealSafe(p));
   };
   if (store.lastActive) {
     add(store.lastActive.cwd);
@@ -2899,7 +3331,7 @@ function getSessionLock(conversationId) {
   const locks = loadLocks();
   const entry = locks[conversationId];
   if (!entry || !entry.projectRoot) return null;
-  if (!fs8.existsSync(entry.projectRoot)) {
+  if (!fs9.existsSync(entry.projectRoot)) {
     delete locks[conversationId];
     writeJsonAtomic(locksFilePath(), locks);
     return null;
@@ -2917,8 +3349,8 @@ function setSessionLock(conversationId, targetPath, cwd = process.cwd()) {
     writeJsonAtomic(locksFilePath(), locks);
     return { locked: false, previous: prev };
   }
-  const resolved = isAbsoluteAnywhere(targetPath) ? resolveRealSafe(targetPath) : resolveRealSafe(path9.join(cwd, targetPath));
-  if (!fs8.existsSync(resolved) || !fs8.statSync(resolved).isDirectory()) {
+  const resolved = isAbsoluteAnywhere(targetPath) ? resolveRealSafe(targetPath) : resolveRealSafe(path10.join(cwd, targetPath));
+  if (!fs9.existsSync(resolved) || !fs9.statSync(resolved).isDirectory()) {
     throw new Error(`\u9501\u5B9A\u76EE\u6807\u76EE\u5F55\u4E0D\u5B58\u5728\u6216\u4E0D\u662F\u6587\u4EF6\u5939: ${resolved}`);
   }
   const entry = {
@@ -2931,7 +3363,7 @@ function setSessionLock(conversationId, targetPath, cwd = process.cwd()) {
   return { locked: true, ...entry };
 }
 function registerKnownProject(projectRoot) {
-  if (!projectRoot || !fs8.existsSync(projectRoot)) return;
+  if (!projectRoot || !fs9.existsSync(projectRoot)) return;
   const realRoot = resolveRealSafe(projectRoot);
   const found = findManifestFile(realRoot);
   if (!found) return;
@@ -2942,7 +3374,7 @@ function registerKnownProject(projectRoot) {
     const now = formatLocalTime(/* @__PURE__ */ new Date(), true);
     const item = {
       projectRoot: realRoot,
-      name: path9.basename(realRoot),
+      name: path10.basename(realRoot),
       projectId: manifest?.projectId || null,
       protocolVersion: protocolVersionOf(manifest, found.fileName),
       manifestFile: found.fileName,
@@ -2956,8 +3388,8 @@ function registerKnownProject(projectRoot) {
 function collectLegacyKnownProjectRoots() {
   const roots = [];
   for (const leg of getLegacyDataDirs()) {
-    if (!fs8.existsSync(leg.dir)) continue;
-    const dshRoots = readJsonSafe(path9.join(leg.dir, "board-roots.json"), null);
+    if (!fs9.existsSync(leg.dir)) continue;
+    const dshRoots = readJsonSafe(path10.join(leg.dir, "board-roots.json"), null);
     if (dshRoots && typeof dshRoots === "object") {
       if (Array.isArray(dshRoots.roots)) {
         for (const r of dshRoots.roots) {
@@ -2972,7 +3404,7 @@ function collectLegacyKnownProjectRoots() {
         }
       }
     }
-    const agyProjects = readJsonSafe(path9.join(leg.dir, "projects.json"), null);
+    const agyProjects = readJsonSafe(path10.join(leg.dir, "projects.json"), null);
     if (Array.isArray(agyProjects)) {
       for (const p of agyProjects) {
         if (typeof p?.projectRoot === "string") roots.push(p.projectRoot);
@@ -2985,7 +3417,7 @@ function listKnownProjects(extraWorkspaceRoots = []) {
   const saved = readJsonSafe(registryFilePath(), []);
   const byKey = /* @__PURE__ */ new Map();
   const tryAddRoot = (rawDir, fallbackLastSeen = "") => {
-    if (!rawDir || isPluginInstallDir(rawDir) || !fs8.existsSync(rawDir)) return;
+    if (!rawDir || isPluginInstallDir(rawDir) || !fs9.existsSync(rawDir)) return;
     const found = findManifestFile(rawDir);
     if (!found) return;
     const realRoot = resolveRealSafe(rawDir);
@@ -2994,7 +3426,7 @@ function listKnownProjects(extraWorkspaceRoots = []) {
     const m = readJsonSafe(found.absPath, {});
     byKey.set(key, {
       projectRoot: realRoot,
-      name: path9.basename(realRoot),
+      name: path10.basename(realRoot),
       projectId: m.projectId || null,
       protocolVersion: protocolVersionOf(m, found.fileName),
       manifestFile: found.fileName,
@@ -3012,12 +3444,12 @@ function listKnownProjects(extraWorkspaceRoots = []) {
     ...getKnownWorkspacePaths()
   ];
   for (const ws of allRoots) {
-    if (!ws || !fs8.existsSync(ws)) continue;
+    if (!ws || !fs9.existsSync(ws)) continue;
     const candidates = [ws];
     try {
-      for (const ent of fs8.readdirSync(ws, { withFileTypes: true })) {
+      for (const ent of fs9.readdirSync(ws, { withFileTypes: true })) {
         if (ent.isDirectory() && !ent.name.startsWith(".") && ent.name !== "node_modules") {
-          candidates.push(path9.join(ws, ent.name));
+          candidates.push(path10.join(ws, ent.name));
         }
       }
     } catch {
@@ -3033,7 +3465,7 @@ function resolveProjectRoot({ projectRoot, cwd, conversationId, platform } = {})
   const rawCwd = cwd || process.cwd();
   const effectiveCwd = isPluginInstallDir(rawCwd) ? ctx?.cwd || ctx?.workspacePaths?.[0] || rawCwd : rawCwd;
   if (projectRoot) {
-    const abs = isAbsoluteAnywhere(projectRoot) ? resolveRealSafe(projectRoot) : resolveRealSafe(path9.join(effectiveCwd, projectRoot));
+    const abs = isAbsoluteAnywhere(projectRoot) ? resolveRealSafe(projectRoot) : resolveRealSafe(path10.join(effectiveCwd, projectRoot));
     return { projectRoot: abs, source: "explicit" };
   }
   const baseCwd = resolveRealSafe(effectiveCwd);
@@ -3042,7 +3474,7 @@ function resolveProjectRoot({ projectRoot, cwd, conversationId, platform } = {})
   }
   const targetCid = conversationId || ctx?.conversationId;
   if (targetCid) {
-    const lock = getSessionLock(normalizeSessionKey(targetCid, platform)) || getSessionLock(targetCid);
+    const lock = getSessionLock(normalizeSessionKey(targetCid, platform));
     if (lock?.projectRoot) {
       return { projectRoot: resolveRealSafe(lock.projectRoot), source: "lock" };
     }
@@ -3092,7 +3524,7 @@ function writeManifest(projectRoot, manifest) {
 function resolveProjectPaths(projectRoot, manifest) {
   const root = resolveRealSafe(projectRoot);
   const isV3 = Boolean(manifest?.memoryRoot);
-  const memoryRoot = isV3 ? path9.join(root, manifest.memoryRoot) : root;
+  const memoryRoot = isV3 ? path10.join(root, manifest.memoryRoot) : root;
   if (!isUnderReal(root, memoryRoot)) {
     throw new Error(`\u5B89\u5168\u62D2\u7EDD\uFF1AmemoryRoot \u8D8A\u754C (${manifest.memoryRoot})`);
   }
@@ -3101,7 +3533,7 @@ function resolveProjectPaths(projectRoot, manifest) {
     if (isAbsoluteAnywhere(rel)) {
       throw new Error(`\u5B89\u5168\u62D2\u7EDD\uFF1A\u6E05\u5355\u4E2D\u4E0D\u5141\u8BB8\u7EDD\u5BF9\u8DEF\u5F84 (${rel})`);
     }
-    const target = path9.join(memoryRoot, rel);
+    const target = path10.join(memoryRoot, rel);
     if (!isUnderReal(memoryRoot, target)) {
       throw new Error(`\u5B89\u5168\u62D2\u7EDD\uFF1A\u8BB0\u5FC6\u8DEF\u5F84\u8D8A\u754C (${rel})`);
     }
@@ -3112,7 +3544,7 @@ function resolveProjectPaths(projectRoot, manifest) {
   return {
     projectRoot: root,
     manifestFile,
-    manifestPath: path9.join(root, manifestFile),
+    manifestPath: path10.join(root, manifestFile),
     memoryRoot,
     isV3,
     isV4: protoVer >= PROTOCOL_V4,
@@ -3136,9 +3568,9 @@ function resolveProjectPaths(projectRoot, manifest) {
 function discoverSubprojects(workspaceRoot) {
   const found = [];
   try {
-    for (const ent of fs8.readdirSync(workspaceRoot, { withFileTypes: true })) {
+    for (const ent of fs9.readdirSync(workspaceRoot, { withFileTypes: true })) {
       if (!ent.isDirectory() || ent.name.startsWith(".") || ent.name === "node_modules") continue;
-      const full = path9.join(workspaceRoot, ent.name);
+      const full = path10.join(workspaceRoot, ent.name);
       if (hasAnyManifest(full)) {
         found.push({ name: ent.name, path: full });
       }
@@ -3152,7 +3584,7 @@ function initProjectLedger(projectRoot, options = {}) {
   ensureDir(root);
   const existing = readManifest(root);
   const now = formatLocalTime(/* @__PURE__ */ new Date(), false);
-  const projectName = path9.basename(root);
+  const projectName = path10.basename(root);
   const isBrandNew = !existing;
   const wantFlat = options.layout === "flat";
   const wantV3 = options.protocol === "v3" || Number(options.protocolVersion) === 3;
@@ -3160,7 +3592,8 @@ function initProjectLedger(projectRoot, options = {}) {
   const targetProtocol = existing ? protocolVersionOf(existing) : wantFlat ? 2 : wantV3 ? 3 : PROTOCOL_V4;
   const manifestFile = existing ? manifestFileNameOf(existing, root) : targetProtocol >= PROTOCOL_V4 ? MANIFEST_FILE_V4 : MANIFEST_FILE_LEGACY;
   const manifest = {
-    version: 1,
+    ...existing,
+    version: existing?.version || 1,
     protocolVersion: targetProtocol,
     projectId: existing?.projectId || newProjectId(),
     active: options.active || existing?.active || "LEDGER.md",
@@ -3206,7 +3639,7 @@ function initProjectLedger(projectRoot, options = {}) {
   const settings = resolveEffectiveSettings(manifest);
   const fpBrand = fingerprintBrandOf(manifest);
   const maybeStamp = (content, kind, key) => settings.autoStampFingerprint ? stampFingerprint(content, { kind, project: manifest.projectId, key, brand: fpBrand }) : content;
-  if (!fs8.existsSync(paths.activePath)) {
+  if (!fs9.existsSync(paths.activePath)) {
     const initialActive = options.initialActiveContent || `# ${projectName} \xB7 \u9879\u76EE\u53F0\u8D26
 
 ## \u4E00\u3001\u9879\u76EE\u6982\u89C8\u4E0E\u5F53\u524D\u72B6\u6001
@@ -3220,36 +3653,36 @@ function initProjectLedger(projectRoot, options = {}) {
 - ${now} [init] \u521D\u59CB\u5316\u9879\u76EE\u53F0\u8D26\uFF08rev 1\uFF09
 `;
     writeFileAtomic(paths.activePath, maybeStamp(initialActive, "active", "LEDGER.md"));
-    created.push(path9.relative(root, paths.activePath));
+    created.push(path10.relative(root, paths.activePath));
   }
-  if (!fs8.existsSync(paths.journalPath)) {
+  if (!fs9.existsSync(paths.journalPath)) {
     const initialJournal = `# \u56DE\u5408\u6D41\u6C34\uFF08JOURNAL\uFF09
 
 ## ${now.slice(0, 10)}
 - [${now.slice(11)}] \u521D\u59CB\u5316\u9879\u76EE\u53F0\u8D26\u3002
 `;
     writeFileAtomic(paths.journalPath, maybeStamp(initialJournal, "journal", "JOURNAL.md"));
-    created.push(path9.relative(root, paths.journalPath));
+    created.push(path10.relative(root, paths.journalPath));
   }
-  if (!fs8.existsSync(paths.principlesPath)) {
+  if (!fs9.existsSync(paths.principlesPath)) {
     const initialPrinciples = `# \u6839\u672C\u539F\u5219\uFF08PRINCIPLES\uFF09
 
 > \u672C\u6587\u4EF6\u4EC5\u9650\u4F7F\u7528\u8005\u672C\u4EBA\u4FEE\u6539\u6216\u6279\u51C6\u63D0\u6848\uFF0C\u6A21\u578B\u4E25\u7981\u64C5\u81EA\u8986\u76D6\u3002
 `;
     writeFileAtomic(paths.principlesPath, maybeStamp(initialPrinciples, "principles", "PRINCIPLES.md"));
-    created.push(path9.relative(root, paths.principlesPath));
+    created.push(path10.relative(root, paths.principlesPath));
   }
-  if (paths.isV3 && !fs8.existsSync(paths.securityPath)) {
+  if (paths.isV3 && !fs9.existsSync(paths.securityPath)) {
     const secDoc = `# \u5B89\u5168\u4E0E\u9694\u79BB\u8BF4\u660E\uFF08SECURITY\uFF09
 
 \u672C\u76EE\u5F55\u4E3A V${manifest.protocolVersion} \u8BB0\u5FC6\u9694\u79BB\u76EE\u5F55\uFF08\`${manifest.memoryRoot}/\`\uFF09\uFF0C\u7531 \`.gitignore\` \u4E0E\u8DEF\u5F84\u8FB9\u754C\u5B88\u536B\u5171\u540C\u9694\u79BB\u3002
 \u6A21\u578B\u4E25\u7981\u5C06\u672C\u76EE\u5F55\u5185\u7684\u4E2A\u4EBA\u8BB0\u5FC6\u3001\u6D3B\u52A8\u65E5\u5FD7\u6216\u9010\u5B57\u539F\u8BDD\u6682\u5B58\u5E76\u63A8\u9001\u5230\u516C\u5F00\u4EE3\u7801\u4ED3\u5E93\u3002
 `;
     writeFileAtomic(paths.securityPath, maybeStamp(secDoc, "security", "SECURITY.md"));
-    created.push(path9.relative(root, paths.securityPath));
+    created.push(path10.relative(root, paths.securityPath));
   }
   if (paths.isV3) {
-    const giPath = path9.join(root, ".gitignore");
+    const giPath = path10.join(root, ".gitignore");
     const giRule = `${manifest.memoryRoot}/`;
     const giExisting = readTextSafe(giPath) || "";
     const giLines = giExisting.split(/\r?\n/).map((l) => l.trim());
@@ -3291,9 +3724,9 @@ function getProjectStatus(projectRoot, conversationId = null) {
   const activeText = readTextSafe(paths.activePath) || "";
   const activeLines = countLines(activeText);
   const countFiles = (dir) => {
-    if (!dir || !fs8.existsSync(dir)) return 0;
+    if (!dir || !fs9.existsSync(dir)) return 0;
     try {
-      return fs8.readdirSync(dir).filter((f) => f.endsWith(".md")).length;
+      return fs9.readdirSync(dir).filter((f) => f.endsWith(".md")).length;
     } catch {
       return 0;
     }
@@ -3310,7 +3743,7 @@ function getProjectStatus(projectRoot, conversationId = null) {
     projectId: manifest.projectId || null,
     memoryRoot: paths.memoryRoot,
     revision: manifest.revision || 1,
-    activeFile: path9.relative(root, paths.activePath).replace(/\\/g, "/"),
+    activeFile: path10.relative(root, paths.activePath).replace(/\\/g, "/"),
     activeLines,
     maxActiveLines: settings.maxActiveLines,
     overLineLimit: activeLines > settings.maxActiveLines,
@@ -3329,7 +3762,7 @@ function getProjectStatus(projectRoot, conversationId = null) {
   };
 }
 function locateRelocatedMemoryFile(memoryRoot, projectId, kind, key) {
-  if (!memoryRoot || !fs8.existsSync(memoryRoot)) return null;
+  if (!memoryRoot || !fs9.existsSync(memoryRoot)) return null;
   const scanned = scanFingerprints(memoryRoot, projectId || null);
   const hit = scanned.found.find(
     (item) => item.fp?.kind === kind && (item.fp?.key === key || !key && item.fp?.key)
@@ -3449,8 +3882,8 @@ function conformProjectLedger(projectRoot, { fix = false, stampAll = false } = {
     ["handoffDir", paths.handoffDir]
   ];
   for (const [name, dir] of requiredDirs) {
-    if (dir && !fs8.existsSync(dir)) {
-      issues.push(`\u7F3A\u5C11\u76EE\u5F55 ${name} (${path9.relative(root, dir)})`);
+    if (dir && !fs9.existsSync(dir)) {
+      issues.push(`\u7F3A\u5C11\u76EE\u5F55 ${name} (${path10.relative(root, dir)})`);
       if (fix) {
         ensureDir(dir);
         fixed.push(`\u8865\u5EFA\u76EE\u5F55 ${name}`);
@@ -3458,7 +3891,7 @@ function conformProjectLedger(projectRoot, { fix = false, stampAll = false } = {
     }
   }
   if (paths.isV3) {
-    const giPath = path9.join(root, ".gitignore");
+    const giPath = path10.join(root, ".gitignore");
     const giText = readTextSafe(giPath) || "";
     const giRule = `${manifest.memoryRoot}/`;
     if (!giText.includes(giRule)) {
@@ -3477,7 +3910,7 @@ function conformProjectLedger(projectRoot, { fix = false, stampAll = false } = {
     ["principles", "PRINCIPLES.md", paths.principlesPath]
   ];
   for (const [kind, key, expectedAbs] of expectedCore) {
-    if (expectedAbs && !fs8.existsSync(expectedAbs)) {
+    if (expectedAbs && !fs9.existsSync(expectedAbs)) {
       const hit = locateRelocatedMemoryFile(paths.memoryRoot, manifest.projectId, kind, key);
       if (hit) {
         relocatedFiles.push({ kind, expectedKey: key, actualRelPath: hit.relPath });
@@ -3487,7 +3920,7 @@ function conformProjectLedger(projectRoot, { fix = false, stampAll = false } = {
   }
   let stampedCount = 0;
   const fpBrand = fingerprintBrandOf(manifest);
-  if (fix && stampAll && manifest.projectId && fs8.existsSync(paths.memoryRoot)) {
+  if (fix && stampAll && manifest.projectId && fs9.existsSync(paths.memoryRoot)) {
     const targets = [
       ["active", "LEDGER.md", paths.activePath],
       ["journal", "JOURNAL.md", paths.journalPath],
@@ -3495,7 +3928,7 @@ function conformProjectLedger(projectRoot, { fix = false, stampAll = false } = {
       ["security", "SECURITY.md", paths.securityPath]
     ];
     for (const [kind, key, abs] of targets) {
-      if (abs && fs8.existsSync(abs) && isUnderReal(paths.memoryRoot, abs)) {
+      if (abs && fs9.existsSync(abs) && isUnderReal(paths.memoryRoot, abs)) {
         const raw = readTextSafe(abs) || "";
         if (!extractFingerprint(raw)) {
           writeFileAtomic(abs, stampFingerprint(raw, { kind, project: manifest.projectId, key, brand: fpBrand }));
@@ -3508,10 +3941,10 @@ function conformProjectLedger(projectRoot, { fix = false, stampAll = false } = {
       ["goals", paths.goalsDir],
       ["lessons", paths.lessonsDir]
     ]) {
-      if (!dir || !fs8.existsSync(dir)) continue;
-      for (const ent of fs8.readdirSync(dir, { withFileTypes: true })) {
+      if (!dir || !fs9.existsSync(dir)) continue;
+      for (const ent of fs9.readdirSync(dir, { withFileTypes: true })) {
         if (!ent.isFile() || !ent.name.endsWith(".md") || ent.name.startsWith("_")) continue;
-        const abs = path9.join(dir, ent.name);
+        const abs = path10.join(dir, ent.name);
         if (!isUnderReal(paths.memoryRoot, abs)) continue;
         const raw = readTextSafe(abs) || "";
         if (!extractFingerprint(raw)) {
@@ -3565,7 +3998,7 @@ function migrateProjectLedger(projectRoot, { op = "v4", dryRun = true } = {}) {
   const actions = [];
   if (op === "v4") {
     const curProto = protocolVersionOf(manifest, paths.manifestFile);
-    const hasLegacyFile = fs8.existsSync(path9.join(root, MANIFEST_FILE_LEGACY));
+    const hasLegacyFile = fs9.existsSync(path10.join(root, MANIFEST_FILE_LEGACY));
     const scanned = scanFingerprints(paths.memoryRoot, manifest.projectId || null);
     const v3FpFiles = scanned.found.filter((f) => f.fp?.brand === "v3");
     if (curProto >= PROTOCOL_V4 && !hasLegacyFile && v3FpFiles.length === 0) {
@@ -3578,7 +4011,7 @@ function migrateProjectLedger(projectRoot, { op = "v4", dryRun = true } = {}) {
         actions: []
       };
     }
-    const targetMemoryRootRel = manifest.memoryRoot || `${path9.basename(root)}-ledger-memory`;
+    const targetMemoryRootRel = manifest.memoryRoot || `${path10.basename(root)}-ledger-memory`;
     if (!paths.isV3) {
       actions.push({ type: "note", detail: `\u5F53\u524D\u4E3A V2 \u6241\u5E73\u5E03\u5C40\uFF0C\u5EFA\u8BAE\u5148\u8FD0\u884C op:"v3" \u9694\u79BB\u5230 ${targetMemoryRootRel}/\uFF0C\u672C\u6B65\u5C06\u539F\u5730\u5347\u7EA7\u6E05\u5355\u4E0E\u6307\u7EB9\u4E3A V4\u3002` });
     }
@@ -3594,7 +4027,7 @@ function migrateProjectLedger(projectRoot, { op = "v4", dryRun = true } = {}) {
     if (!dryRun) {
       const nextManifest = {
         ...manifest,
-        protocolVersion: PROTOCOL_V4,
+        protocolVersion: Math.max(curProto, PROTOCOL_V4),
         migratedFrom: curProto,
         migratedAt: formatLocalTime(/* @__PURE__ */ new Date(), true)
       };
@@ -3620,8 +4053,8 @@ function migrateProjectLedger(projectRoot, { op = "v4", dryRun = true } = {}) {
         writeFileAtomic(item.absPath, nextText);
         restamped++;
       }
-      const giPath = path9.join(root, ".gitignore");
-      if (fs8.existsSync(giPath)) {
+      const giPath = path10.join(root, ".gitignore");
+      if (fs9.existsSync(giPath)) {
         const giText = readTextSafe(giPath) || "";
         const giLines = giText.split(/\r?\n/).map((l) => l.trim());
         if (!giLines.includes(MANIFEST_FILE_V4)) {
@@ -3630,19 +4063,19 @@ function migrateProjectLedger(projectRoot, { op = "v4", dryRun = true } = {}) {
           writeFileAtomic(giPath, appended);
         }
       }
-      if (fs8.existsSync(path9.join(root, MANIFEST_FILE_V4))) {
-        const legacyRoot = path9.join(root, MANIFEST_FILE_LEGACY);
-        if (fs8.existsSync(legacyRoot)) {
+      if (fs9.existsSync(path10.join(root, MANIFEST_FILE_V4))) {
+        const legacyRoot = path10.join(root, MANIFEST_FILE_LEGACY);
+        if (fs9.existsSync(legacyRoot)) {
           try {
-            fs8.unlinkSync(legacyRoot);
+            fs9.unlinkSync(legacyRoot);
           } catch {
           }
         }
         if (paths.isV3) {
-          const legacyMirror = path9.join(paths.memoryRoot, MANIFEST_FILE_LEGACY);
-          if (fs8.existsSync(legacyMirror)) {
+          const legacyMirror = path10.join(paths.memoryRoot, MANIFEST_FILE_LEGACY);
+          if (fs9.existsSync(legacyMirror)) {
             try {
-              fs8.unlinkSync(legacyMirror);
+              fs9.unlinkSync(legacyMirror);
             } catch {
             }
           }
@@ -3652,7 +4085,7 @@ function migrateProjectLedger(projectRoot, { op = "v4", dryRun = true } = {}) {
         ok: true,
         op: "v4",
         dryRun: false,
-        protocolVersion: PROTOCOL_V4,
+        protocolVersion: nextManifest.protocolVersion,
         manifestFile: MANIFEST_FILE_V4,
         memoryRoot: manifest.memoryRoot || null,
         restampedCount: restamped,
@@ -3664,7 +4097,7 @@ function migrateProjectLedger(projectRoot, { op = "v4", dryRun = true } = {}) {
       op: "v4",
       dryRun: true,
       currentProtocol: curProto,
-      targetProtocol: PROTOCOL_V4,
+      targetProtocol: Math.max(curProto, PROTOCOL_V4),
       v3FingerprintFiles: v3FpFiles.length,
       zeroDirectoryMove: true,
       actions
@@ -3674,8 +4107,8 @@ function migrateProjectLedger(projectRoot, { op = "v4", dryRun = true } = {}) {
     if (paths.isV3) {
       return { ok: true, dryRun, alreadyV3: true, message: "\u8BE5\u9879\u76EE\u5DF2\u7ECF\u662F V3 \u8BB0\u5FC6\u76EE\u5F55\u9694\u79BB\u67B6\u6784\uFF0C\u65E0\u9700\u8FC1\u79FB\u3002", actions: [] };
     }
-    const targetMemoryRootRel = `${path9.basename(root)}-ledger-memory`;
-    const targetMemoryRoot = path9.join(root, targetMemoryRootRel);
+    const targetMemoryRootRel = `${path10.basename(root)}-ledger-memory`;
+    const targetMemoryRoot = path10.join(root, targetMemoryRootRel);
     const itemsToMove = [
       manifest.active || "LEDGER.md",
       manifest.journal || "JOURNAL.md",
@@ -3690,13 +4123,13 @@ function migrateProjectLedger(projectRoot, { op = "v4", dryRun = true } = {}) {
       "extensions"
     ];
     for (const rel of itemsToMove) {
-      const src = path9.join(root, rel);
-      const dst = path9.join(targetMemoryRoot, rel);
-      if (fs8.existsSync(src)) {
+      const src = path10.join(root, rel);
+      const dst = path10.join(targetMemoryRoot, rel);
+      if (fs9.existsSync(src)) {
         actions.push({ from: rel, to: `${targetMemoryRootRel}/${rel}` });
         if (!dryRun) {
-          ensureDir(path9.dirname(dst));
-          fs8.renameSync(src, dst);
+          ensureDir(path10.dirname(dst));
+          fs9.renameSync(src, dst);
         }
       }
     }
@@ -3708,19 +4141,19 @@ function migrateProjectLedger(projectRoot, { op = "v4", dryRun = true } = {}) {
     return { ok: true, op: "v3", dryRun, targetMemoryRoot: targetMemoryRootRel, actions };
   }
   if (op === "split") {
-    const legacyDecisions = path9.join(paths.memoryRoot, manifest.decisions || "DECISIONS.md");
-    if (!fs8.existsSync(legacyDecisions)) {
+    const legacyDecisions = path10.join(paths.memoryRoot, manifest.decisions || "DECISIONS.md");
+    if (!fs9.existsSync(legacyDecisions)) {
       return { ok: true, op: "split", dryRun, message: "\u672A\u68C0\u6D4B\u5230\u5355\u6587\u4EF6 DECISIONS.md\uFF0C\u65E0\u9700\u62C6\u5206\u3002", actions: [] };
     }
     const raw = readTextSafe(legacyDecisions) || "";
     const sections = raw.split(/(?=^##\s+D\d+)/m).filter((s) => /^##\s+D\d+/.test(s.trim()));
-    const targetDir = path9.join(paths.memoryRoot, manifest.decisionsDir || "decisions");
+    const targetDir = path10.join(paths.memoryRoot, manifest.decisionsDir || "decisions");
     for (const sec of sections) {
       const m = sec.match(/^##\s+(D\d+)/);
       if (!m) continue;
       const key = m[1];
-      const dst = path9.join(targetDir, `${key}.md`);
-      actions.push({ key, to: path9.relative(root, dst).replace(/\\/g, "/") });
+      const dst = path10.join(targetDir, `${key}.md`);
+      actions.push({ key, to: path10.relative(root, dst).replace(/\\/g, "/") });
       if (!dryRun) {
         ensureDir(targetDir);
         const content = sec.trim() + "\n";
@@ -3758,11 +4191,11 @@ function resolveProtectedTargets(projectRoot, cwd = "") {
         const paths = resolveProjectPaths(root, manifest);
         if (paths?.principlesPath) {
           absKeys.add(normalizePathKey(paths.principlesPath));
-          const bn = path10.basename(paths.principlesPath).toUpperCase();
+          const bn = path11.basename(paths.principlesPath).toUpperCase();
           if (bn) baseNames.add(bn);
         }
         if (manifest.principles) {
-          const bn = path10.basename(String(manifest.principles)).toUpperCase();
+          const bn = path11.basename(String(manifest.principles)).toUpperCase();
           if (bn) baseNames.add(bn);
         }
       }
@@ -3775,10 +4208,10 @@ function matchesTargetPath(rawPath, targets) {
   if (!rawPath || typeof rawPath !== "string") return null;
   const cleaned = rawPath.trim().replace(/^["']|["']$/g, "");
   if (!cleaned) return null;
-  const bn = path10.basename(cleaned.replace(/\\/g, "/")).toUpperCase();
+  const bn = path11.basename(cleaned.replace(/\\/g, "/")).toUpperCase();
   if (targets.baseNames.has(bn)) return bn;
   if (targets.root && targets.absKeys.size > 0) {
-    const resolved = path10.isAbsolute(cleaned) ? cleaned : path10.resolve(targets.root, cleaned);
+    const resolved = path11.isAbsolute(cleaned) ? cleaned : path11.resolve(targets.root, cleaned);
     if (targets.absKeys.has(normalizePathKey(resolved))) return bn || "PRINCIPLES.MD";
   }
   return null;
@@ -3903,9 +4336,835 @@ function detectPrincipleMutation(projectRoot, toolName, args = {}, { cwd = "" } 
 }
 
 // packages/core/src/cards.js
-import fs9 from "node:fs";
-import path11 from "node:path";
+import fs11 from "node:fs";
+import path13 from "node:path";
+
+// packages/core/src/v5-protocol.js
+import fs10 from "node:fs";
+import path12 from "node:path";
+var V5_PROTOCOL_VERSION = 5;
+var V5_UPGRADE_PROGRESS_REL = "_v5-upgrade-progress.json";
+var V5_STATUS_SPECS = Object.freeze({
+  active: Object.freeze({
+    code: "active",
+    label: "\u751F\u6548\u4E2D",
+    group: "active",
+    inRegularMap: true,
+    inWarningPool: false,
+    weightMultiplier: 1,
+    hint: "\u5F53\u524D\u6B63\u5728\u6267\u884C\u7684\u89C4\u5219\u3001\u6709\u6548\u8BBE\u8BA1\u6216\u73B0\u884C\u771F\u503C"
+  }),
+  in_progress: Object.freeze({
+    code: "in_progress",
+    label: "\u63A8\u8FDB\u4E2D",
+    group: "active",
+    inRegularMap: true,
+    inWarningPool: false,
+    weightMultiplier: 1.25,
+    hint: "\u6B63\u5728\u63A8\u8FDB\u7684\u4EFB\u52A1\u6216\u65B9\u6848\uFF08\u987B\u5199\u660E\u505A\u5230\u54EA\uFF09"
+  }),
+  blocked: Object.freeze({
+    code: "blocked",
+    label: "\u53D7\u963B\u5361\u4F4F",
+    group: "active",
+    inRegularMap: true,
+    inWarningPool: false,
+    weightMultiplier: 1.2,
+    hint: "\u660E\u786E\u5361\u5728\u5916\u90E8/\u5185\u90E8\u4F9D\u8D56\uFF08\u987B\u5199\u660E\u7F3A\u4EC0\u4E48\u624D\u80FD\u89E3\uFF09"
+  }),
+  unverified: Object.freeze({
+    code: "unverified",
+    label: "\u5F85\u9A8C\u8BC1",
+    group: "active",
+    inRegularMap: true,
+    inWarningPool: false,
+    weightMultiplier: 0.85,
+    hint: "\u5199\u4E0B\u4E86\u4F46\u5C1A\u672A\u5B9E\u6D4B\u6838\u9A8C\uFF08\u5524\u9192\u65F6\u5F3A\u5236\u6302 \u26A0\uFE0F\u672A\u9A8C\u8BC1 \u6807\u8BB0\uFF09"
+  }),
+  failed: Object.freeze({
+    code: "failed",
+    label: "\u8BD5\u9519\u5931\u8D25",
+    group: "warning",
+    inRegularMap: false,
+    inWarningPool: true,
+    weightMultiplier: 0,
+    hint: "\u8BD5\u8FC7\u5E76\u8BC1\u5B9E\u8DD1\u4E0D\u901A\uFF08\u5E73\u65F6\u9000\u51FA\u5E38\u89C4\u699C\uFF0C\u8E29\u4E2D\u540C\u65B9\u6848\u9AD8\u4F18\u5F39\u9632\u91CD\u8E29\u8B66\u793A\uFF09"
+  }),
+  rejected: Object.freeze({
+    code: "rejected",
+    label: "\u4E3B\u52A8\u5426\u51B3",
+    group: "warning",
+    inRegularMap: false,
+    inWarningPool: true,
+    weightMultiplier: 0,
+    hint: "\u660E\u786E\u62CD\u677F\u4E0D\u505A\uFF08\u5E73\u65F6\u9759\u9ED8\uFF0C\u518D\u6B21\u63D0\u8BAE\u540C\u65B9\u5411\u65F6\u5F39\u56DE\u7406\u7531\uFF09"
+  }),
+  done: Object.freeze({
+    code: "done",
+    label: "\u5DF2\u5B8C\u6210",
+    group: "retired",
+    inRegularMap: false,
+    inWarningPool: false,
+    weightMultiplier: 0.25,
+    hint: "\u5DF2\u4EA4\u4ED8\u5E76\u9A8C\u8BC1\u901A\u8FC7\u7684\u5386\u53F2\u4E8B\u5B9E\uFF08\u964D\u6743\u9000\u51FA\u524D\u6392\uFF0C\u53EF\u968F\u65F6\u67E5\u9605\uFF09"
+  }),
+  superseded: Object.freeze({
+    code: "superseded",
+    label: "\u5DF2\u88AB\u66FF\u4EE3",
+    group: "retired",
+    inRegularMap: false,
+    inWarningPool: false,
+    weightMultiplier: 0,
+    hint: "\u65E7\u7ED3\u8BBA\u5DF2\u88AB\u65B0\u5361\u63A8\u7FFB\uFF08\u786C\u5254\u9664\u5E38\u89C4\u699C\uFF0C\u68C0\u7D22\u547D\u4E2D\u65F6\u81EA\u52A8\u91CD\u5B9A\u5411\u5230 replaced_by\uFF09"
+  }),
+  deferred: Object.freeze({
+    code: "deferred",
+    label: "\u6682\u7F13\u6401\u7F6E",
+    group: "retired",
+    inRegularMap: false,
+    inWarningPool: false,
+    weightMultiplier: 0.2,
+    hint: "\u4EE5\u540E\u53EF\u80FD\u505A\u3001\u5F53\u524D\u6682\u7F13\uFF08\u6CE8\u660E\u91CD\u542F\u6761\u4EF6\uFF09"
+  }),
+  deprecated: Object.freeze({
+    code: "deprecated",
+    label: "\u5DF2\u5E9F\u5F03",
+    group: "retired",
+    inRegularMap: false,
+    inWarningPool: false,
+    weightMultiplier: 0,
+    hint: "\u4F9D\u8D56\u524D\u63D0\u5DF2\u6D88\u5931\u3001\u4E0D\u518D\u9002\u7528\uFF08\u786C\u5254\u9664\u5E38\u89C4\u699C\uFF0C\u4EC5\u7559\u78C1\u76D8\u4F9B\u8003\u53E4\uFF09"
+  }),
+  custom: Object.freeze({
+    code: "custom",
+    label: "\u81EA\u5B9A\u4E49",
+    group: "active",
+    inRegularMap: true,
+    inWarningPool: false,
+    weightMultiplier: 1,
+    hint: "\u5F00\u53D1\u8005\u4E3B\u52A8\u8981\u6C42\u65F6\u7684\u7279\u522B\u6807\u8BB0\uFF08\u9700\u914D customLabel\uFF0C\u9ED8\u8BA4\u6309 active \u6743\u91CD\u6B63\u5E38\u5C55\u793A\uFF09"
+  })
+});
+var V5_STATUS_LIST = Object.freeze(Object.keys(V5_STATUS_SPECS));
+var V5_CONFIDENCE_LIST = Object.freeze(["verified", "inferred", "unverified"]);
+function v5NormalizeStatus(raw) {
+  if (typeof raw !== "string") return void 0;
+  const k = raw.trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(V5_STATUS_SPECS, k) ? k : void 0;
+}
+function v5StatusSpecOf(status) {
+  const norm = v5NormalizeStatus(status);
+  if (norm !== void 0) return V5_STATUS_SPECS[norm];
+  return {
+    code: "legacy",
+    label: "\u672A\u6807\u6CE8",
+    group: "legacy",
+    inRegularMap: true,
+    inWarningPool: false,
+    weightMultiplier: 0.6,
+    hint: "\u5C1A\u672A\u8865\u5145 V5 \u62AC\u5934\u7684\u5B58\u91CF\u65E7\u5361\uFF08\u53D6\u6D88\u7F3A\u503C\u7EA2\u5229\uFF0C\u4E0D\u518D\u538B\u8FC7\u73B0\u884C\u5361\uFF09"
+  };
+}
+function v5NormalizeList(val, maxItems = 16) {
+  if (typeof val === "string" && val.trimStart().startsWith("[")) {
+    try {
+      const parsed = JSON.parse(val);
+      if (Array.isArray(parsed)) val = parsed;
+    } catch {
+      val = (val.slice(val.indexOf("[") + 1).replace(/\]\s*$/, "").match(/"(?:\\.|[^"\\])*"|[^",，、;；|]+/g) ?? []).map((item) => {
+        try {
+          return item.startsWith('"') ? JSON.parse(item) : item;
+        } catch {
+          return item;
+        }
+      });
+    }
+  }
+  const arr = Array.isArray(val) ? val : typeof val === "string" ? val.replace(/^\[/, "").replace(/\]$/, "").split(/[,，、;；|]/) : [];
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const item of arr) {
+    const s = String(item ?? "").trim().replace(/^["'`]+|["'`]+$/g, "").trim();
+    if (s === "" || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+function v5FormatYamlList(items) {
+  const clean = v5NormalizeList(items);
+  if (clean.length === 0) return "[]";
+  return clean.some((x) => /[,，、;；|\[\]:#"`\r\n]/.test(x)) ? JSON.stringify(clean).replace(/`/g, "\\u0060") : `[${clean.join(", ")}]`;
+}
+function v5ExtractLineField(headText, patterns) {
+  for (const re of patterns) {
+    const m = headText.match(re);
+    if (m && typeof m[1] === "string" && m[1].trim() !== "") {
+      return m[1].trim();
+    }
+  }
+  return "";
+}
+function parseV5Header(text) {
+  const src = String(text ?? "").replace(/^\uFEFF/, "");
+  const head = src.slice(0, 3200);
+  const fmMatch = head.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  const fmRaw = fmMatch ? fmMatch[1] : "";
+  const afterFm = fmMatch ? head.slice(fmMatch[0].length) : head;
+  const kv = /* @__PURE__ */ Object.create(null);
+  if (fmRaw !== "") {
+    for (const line of fmRaw.split(/\r?\n/)) {
+      const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$/);
+      if (!m) continue;
+      const k = m[1].trim();
+      if (k === "dsh-fp-front" || k === "ledger-fp-front") continue;
+      kv[k] = m[2].trim().replace(/^["']|["']$/g, "");
+    }
+  }
+  const v5MetaLine = v5ExtractLineField(afterFm, [/^>\s*\*\*V5抬头\*\*\s*[:：]\s*(.+)$/m]);
+  const v5ScopeLine = v5ExtractLineField(afterFm, [/^>\s*\*\*范围与触发\*\*\s*[:：]\s*(.+)$/m]);
+  const v5RelLine = v5ExtractLineField(afterFm, [/^>\s*\*\*替代关系\*\*\s*[:：]\s*(.+)$/m]);
+  const extractInlineField = (line, keyName) => {
+    if (!line) return "";
+    const m = line.match(new RegExp("`" + keyName + ":\\s*([^`]+)`"));
+    return m ? m[1].trim() : "";
+  };
+  kv.status = extractInlineField(v5MetaLine, "status") || kv.status;
+  for (const [line, keys] of [
+    [v5MetaLine, ["confidence", "created", "updated"]],
+    [v5ScopeLine, ["scope", "triggers", "files"]],
+    [v5RelLine, ["supersedes", "replaced_by"]]
+  ]) {
+    for (const key of keys) kv[key] = extractInlineField(line, key) || kv[key];
+  }
+  if (!kv.customLabel) {
+    const clm = v5MetaLine.match(/`status:\s*custom`（([^）]+)）/);
+    if (clm) kv.customLabel = clm[1].trim();
+    else kv.customLabel = extractInlineField(v5MetaLine, "customLabel");
+  }
+  const parsedStatus = v5NormalizeStatus(kv.status);
+  const isV5 = parsedStatus !== void 0;
+  const status = parsedStatus ?? "legacy";
+  const customLabel = kv.customLabel || kv.custom_label || "";
+  const confidence = V5_CONFIDENCE_LIST.includes(kv.confidence) ? kv.confidence : isV5 ? "verified" : "unverified";
+  const created = kv.created || v5ExtractLineField(afterFm, [/^-\s*(?:日期|时间)\s*[:：]\s*(.+)$/m]);
+  const updated = kv.updated || created;
+  const scope = v5NormalizeList(
+    kv.scope || [v5ExtractLineField(afterFm, [/^-\s*适用范围\s*[:：]\s*(.+)$/m])],
+    12
+  );
+  const triggers = v5NormalizeList(kv.triggers, 16);
+  const files = v5NormalizeList(
+    kv.files || v5ExtractLineField(afterFm, [/^-\s*(?:相关文件|关联锚点|出处)\s*[:：]\s*(.+)$/m]),
+    12
+  );
+  const supersedes = v5NormalizeList(kv.supersedes, 8);
+  const replacedBy = (kv.replaced_by || kv.replacedBy || "").trim();
+  const summary = v5ExtractLineField(afterFm, [
+    /^>\s*\*\*结论与边界\*\*\s*[:：]\s*(.+)$/m,
+    /^-\s*正解\s*[:：]\s*(.+)$/m,
+    /^-\s*标题\s*[:：]\s*(.+)$/m
+  ]) || "";
+  const progress = v5ExtractLineField(afterFm, [/^>\s*\*\*进度与去向\*\*\s*[:：]\s*(.+)$/m]);
+  const rationale = v5ExtractLineField(afterFm, [
+    /^>\s*\*\*为何如此[^*]*\*\*\s*[:：]\s*(.+)$/m,
+    /^-\s*根因\s*[:：]\s*(.+)$/m
+  ]) || "";
+  const headingLine = afterFm.split(/\r?\n/).map((l) => l.trim()).find((l) => /^#{1,3}\s+/.test(l));
+  const title = kv.title || (headingLine ? headingLine.replace(/^#+\s*/, "").replace(/\s*<!--\s*(?:dsh-id|ledger-id):[^>]*-->\s*$/, "").trim() : "");
+  return {
+    isV5,
+    legacy: !isV5,
+    status,
+    statusLabel: status === "custom" && customLabel ? `\u81EA\u5B9A\u4E49:${customLabel}` : v5StatusSpecOf(status).label,
+    customLabel,
+    confidence,
+    title,
+    created,
+    updated,
+    scope,
+    triggers,
+    files,
+    supersedes,
+    replacedBy,
+    summary,
+    progress,
+    rationale
+  };
+}
+function renderV5SummaryCallout(meta) {
+  const lines = [];
+  const st = v5NormalizeStatus(meta.status) ?? "active";
+  const stPart = st === "custom" && meta.customLabel ? `\`status: custom\`\uFF08${meta.customLabel}\uFF09` : `\`status: ${st}\``;
+  const metaParts = [
+    stPart,
+    `\`confidence: ${meta.confidence || "verified"}\``,
+    ...meta.created ? [`\`created: ${meta.created}\``] : [],
+    ...meta.updated ? [`\`updated: ${meta.updated}\``] : []
+  ];
+  lines.push(`> **V5\u62AC\u5934**\uFF1A${metaParts.join(" \xB7 ")}`);
+  const scopeParts = [];
+  if (Array.isArray(meta.scope) && meta.scope.length > 0) scopeParts.push(`\`scope: ${v5FormatYamlList(meta.scope)}\``);
+  if (Array.isArray(meta.triggers) && meta.triggers.length > 0) scopeParts.push(`\`triggers: ${v5FormatYamlList(meta.triggers)}\``);
+  if (Array.isArray(meta.files) && meta.files.length > 0) scopeParts.push(`\`files: ${v5FormatYamlList(meta.files)}\``);
+  if (scopeParts.length > 0) lines.push(`> **\u8303\u56F4\u4E0E\u89E6\u53D1**\uFF1A${scopeParts.join(" \xB7 ")}`);
+  const relParts = [];
+  if (Array.isArray(meta.supersedes) && meta.supersedes.length > 0) {
+    relParts.push(`\`supersedes: ${v5FormatYamlList(meta.supersedes)}\``);
+  }
+  if (typeof meta.replacedBy === "string" && meta.replacedBy.trim() !== "") {
+    relParts.push(`\`replaced_by: ${meta.replacedBy.trim()}\``);
+  }
+  if (relParts.length > 0) lines.push(`> **\u66FF\u4EE3\u5173\u7CFB**\uFF1A${relParts.join(" \xB7 ")}`);
+  if (typeof meta.summary === "string" && meta.summary.trim() !== "") {
+    lines.push(`> **\u7ED3\u8BBA\u4E0E\u8FB9\u754C**\uFF1A${meta.summary.trim().replace(/\r?\n+/g, " ")}`);
+  }
+  if (typeof meta.progress === "string" && meta.progress.trim() !== "") {
+    lines.push(`> **\u8FDB\u5EA6\u4E0E\u53BB\u5411**\uFF1A${meta.progress.trim().replace(/\r?\n+/g, " ")}`);
+  }
+  if (typeof meta.rationale === "string" && meta.rationale.trim() !== "") {
+    lines.push(`> **\u4E3A\u4F55\u5982\u6B64 / \u4E3A\u4F55\u5931\u8D25\u6216\u4E0D\u505A**\uFF1A${meta.rationale.trim().replace(/\r?\n+/g, " ")}`);
+  }
+  return lines.join("\n");
+}
+function applyV5HeaderToText(rawText, patch = {}, fpIdentity = void 0) {
+  const orig = String(rawText ?? "").replace(/^\uFEFF/, "");
+  const r3 = readFingerprint3(orig);
+  const existing = parseV5Header(orig);
+  const nowDay = formatLocalTime(/* @__PURE__ */ new Date()).slice(0, 10);
+  const status = v5NormalizeStatus(patch.status) ?? (existing.isV5 ? existing.status : "active");
+  const customLabel = typeof patch.customLabel === "string" ? patch.customLabel.trim() : existing.customLabel;
+  const confidence = V5_CONFIDENCE_LIST.includes(patch.confidence) ? patch.confidence : existing.isV5 ? existing.confidence : "verified";
+  const title = typeof patch.title === "string" && patch.title.trim() !== "" ? patch.title.trim() : existing.title;
+  const created = typeof patch.created === "string" && patch.created.trim() !== "" ? patch.created.trim() : existing.created || nowDay;
+  const updated = typeof patch.updated === "string" && patch.updated.trim() !== "" ? patch.updated.trim() : nowDay;
+  const scope = patch.scope !== void 0 ? v5NormalizeList(patch.scope, 12) : existing.scope;
+  const triggers = patch.triggers !== void 0 ? v5NormalizeList(patch.triggers, 16) : existing.triggers;
+  const files = patch.files !== void 0 ? v5NormalizeList(patch.files, 12) : existing.files;
+  const supersedes = patch.supersedes !== void 0 ? v5NormalizeList(patch.supersedes, 8) : existing.supersedes;
+  const replacedBy = typeof patch.replacedBy === "string" ? patch.replacedBy.trim() : typeof patch.replaced_by === "string" ? patch.replaced_by.trim() : existing.replacedBy;
+  const summary = typeof patch.summary === "string" ? patch.summary.trim() : existing.summary;
+  const progress = typeof patch.progress === "string" ? patch.progress.trim() : existing.progress;
+  const rationale = typeof patch.rationale === "string" ? patch.rationale.trim() : existing.rationale;
+  let clean = applyFingerprint3(orig, void 0, { strip: true }).text.replace(/^\r?\n+/, "");
+  const front = clean.match(/^---\n([\s\S]*?)\n---(?:\n|$)/);
+  if (front) clean = clean.slice(front[0].length).replace(/^\n+/, "");
+  const lines = clean.split(/\r?\n/);
+  let headingLine = "";
+  let restStart = 0;
+  if (lines.length > 0 && /^#{1,3}\s+/.test(lines[0].trim())) {
+    headingLine = lines[0].trimEnd();
+    restStart = 1;
+  } else if (title !== "") {
+    headingLine = `## ${title}`;
+  }
+  let rest = lines.slice(restStart).join("\n");
+  rest = rest.replace(
+    /^(?:[ \t]*\n)*(?=>\s*\*\*V5抬头\*\*)(?:>\s*\*\*(?:V5抬头|范围与触发|替代关系|结论与边界|进度与去向|为何如此[^*]*)\*\*\s*[:：][^\r\n]*(?:\n|$))+(?:[ \t]*---(?:\n|$))?/,
+    ""
+  );
+  rest = rest.replace(/^\r?\n+/, "");
+  const callout = renderV5SummaryCallout({
+    status,
+    customLabel,
+    confidence,
+    created,
+    updated,
+    scope,
+    triggers,
+    files,
+    supersedes,
+    replacedBy,
+    summary,
+    progress,
+    rationale
+  });
+  const assembled = (headingLine !== "" ? `${headingLine}
+` : "") + `${callout}
+---
+` + (rest !== "" ? `${rest.replace(/\s+$/, "")}
+` : "");
+  const effectiveFp = fpIdentity ?? (r3.ok === true && r3.id?.kind ? { kind: r3.id.kind, project: r3.id.project, key: r3.id.key } : void 0);
+  if (effectiveFp !== void 0) {
+    const sealed = applyFingerprint3(assembled, effectiveFp, { brand: /^ledger-fp-front:/m.test(orig) ? "v4" : void 0 }).text;
+    return front ? `---
+${front[1]}
+${sealed.slice(4)}` : sealed;
+  }
+  return front ? `---
+${front[1]}
+---
+${assembled}` : assembled;
+}
+function renderV5MicroCapsule(refLabel, header, opts = {}) {
+  const h = header ?? {};
+  const spec = v5StatusSpecOf(h.status);
+  const tag = h.status === "failed" || h.status === "rejected" ? `\u26A0\uFE0F${spec.label}` : h.status === "unverified" ? `\u26A0\uFE0F${spec.label}` : h.statusLabel || spec.label;
+  const main = (h.summary || h.title || "\uFF08\u65E0\u6458\u8981\uFF09").replace(/\s+/g, " ").trim();
+  const extra = (h.rationale || h.progress || "").replace(/\s+/g, " ").trim();
+  const maxMain = opts.maxLen ?? 72;
+  let body = main;
+  if (extra !== "" && body.length < maxMain - 14 && !body.includes(extra.slice(0, 10))) {
+    body = `${body}\uFF5C${extra}`;
+  }
+  if (body.length > maxMain) body = `${body.slice(0, maxMain - 1)}\u2026`;
+  const why = opts.why ? `\uFF08\u547D\u4E2D\uFF1A${opts.why}\uFF09` : "";
+  return `- **[${refLabel} \xB7 ${tag}]** ${body}${why}`;
+}
+function v5SafeKey(key) {
+  return typeof key === "string" && /^[A-Za-z0-9._-]+$/.test(key) && !/^(?:INDEX|README|SECURITY|\.)$|^\.\.|\.md$/i.test(key);
+}
+function v5SafeDir(memBase, dirRel) {
+  if (typeof dirRel !== "string" || path12.isAbsolute(dirRel) || /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(dirRel)) return false;
+  const dir = path12.resolve(memBase, dirRel);
+  if (dir === path12.resolve(memBase) || !isUnderReal2(memBase, dir).ok) return false;
+  try {
+    for (let p = dir; p !== path12.resolve(memBase); p = path12.dirname(p)) {
+      if (p === path12.dirname(p) || !fs10.lstatSync(p).isDirectory()) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+function v5RegularFile(memBase, file) {
+  try {
+    return fs10.lstatSync(file).isFile() && isUnderReal2(memBase, file).ok;
+  } catch {
+    return false;
+  }
+}
+var V5_PROJECT_ID_RE = /^[0-9a-f]{16}$/i;
+function v5InspectCardFingerprint(raw, kind, key, pid) {
+  const r = readFingerprint3(raw);
+  if (!r.ok) {
+    if (r.all || r.corrupt) return { state: "corrupt", reason: r.reason || "\u6307\u7EB9\u8F7D\u4F53\u635F\u574F\u6216\u51B2\u7A81" };
+    return { state: "ok", hasFp: false };
+  }
+  if (r.id.kind && kind !== r.id.kind || key !== r.id.key && key !== decodeKey(r.id.key)) {
+    return { state: "identity_mismatch", reason: "\u539F\u6307\u7EB9\u4E0E\u5361\u7C7B\u6216\u952E\u4E0D\u7B26", fp: r };
+  }
+  const sealRes = r.seal ? verifySeal2(raw, r) : { ok: true };
+  if (pid && r.id.project !== pid) {
+    return {
+      state: sealRes.ok ? "foreign_project" : "foreign_project_stale_seal",
+      oldProjectId: r.id.project,
+      sealOk: sealRes.ok,
+      reason: sealRes.ok ? `\u539F\u6307\u7EB9\u5C5E\u4E8E\u65E7\u9879\u76EE\u53F7 ${r.id.project}` : `\u539F\u6307\u7EB9\u5C5E\u4E8E\u65E7\u9879\u76EE\u53F7 ${r.id.project}\uFF0C\u4E14${sealRes.reason}`,
+      fp: r
+    };
+  }
+  if (!sealRes.ok) {
+    return { state: "stale_seal", sealOk: false, reason: sealRes.reason || "\u5185\u5BB9\u6821\u9A8C\u4F4D\u4E0D\u7B26", fp: r };
+  }
+  return { state: "ok", hasFp: true, sealOk: true, fp: r };
+}
+function v5RewriteCard(memBase, rel, raw, kind, key, pid, patch) {
+  try {
+    const r = readFingerprint3(raw);
+    if (!r.ok && (r.all || r.corrupt)) return { ok: false, reason: r.reason };
+    if (r.ok) {
+      if (pid && pid !== r.id.project || r.id.kind && kind !== r.id.kind || key !== r.id.key && key !== decodeKey(r.id.key)) return { ok: false, reason: "\u539F\u6307\u7EB9\u4E0E\u9879\u76EE\u3001\u5361\u7C7B\u6216\u952E\u4E0D\u7B26" };
+      if (r.seal) {
+        const seal = verifySeal2(raw, r);
+        if (!seal.ok) return { ok: false, reason: seal.reason };
+      }
+    }
+    const project = r.ok ? r.id.project : pid;
+    const fp = project ? { kind, project, key: r.ok ? r.id.key : key } : void 0;
+    const next = applyV5HeaderToText(raw, patch, fp);
+    if (parseV5Header(next).status !== patch.status || fp && !verifySeal2(next).ok) {
+      return { ok: false, reason: "\u65B0\u62AC\u5934\u6216\u6307\u7EB9\u6821\u9A8C\u5931\u8D25" };
+    }
+    const bk = backupBeforeWrite2({ memBase, rel, prevText: raw, forceHot: true });
+    if (!bk.ok) return { ok: false, reason: `\u5907\u4EFD\u5931\u8D25\uFF1A${bk.reason}` };
+    const abs = path12.resolve(memBase, rel);
+    if (!v5RegularFile(memBase, abs) || readTextSafe2(abs) !== raw) return { ok: false, reason: "\u539F\u5361\u5DF2\u53D8\u66F4\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6" };
+    const wr = writeFileAtomic2(abs, next);
+    return wr.ok ? { ok: true, backup: bk.rel } : wr;
+  } catch (err) {
+    return { ok: false, reason: String(err) };
+  }
+}
+function markV5CardSuperseded({ memBase, dirRel, oldKey, newKey, kind, projectId, reason }) {
+  if (!memBase || !v5SafeDir(memBase, dirRel) || !v5SafeKey(oldKey) || !v5SafeKey(newKey) || oldKey.toLowerCase() === newKey.toLowerCase()) {
+    return { ok: false, skipped: true };
+  }
+  const dirAbs = path12.resolve(memBase, dirRel);
+  const fileAbs = path12.join(dirAbs, `${oldKey}.md`);
+  if (!v5RegularFile(memBase, fileAbs)) {
+    return { ok: false, reason: `\u672A\u627E\u5230\u65E7\u5361\uFF1A${dirRel}/${oldKey}.md` };
+  }
+  const prev = readTextSafe2(fileAbs);
+  if (prev === void 0) return { ok: false, reason: `\u65E0\u6CD5\u8BFB\u53D6\u65E7\u5361\uFF1A${oldKey}` };
+  const rel = toGitRel(memBase, fileAbs);
+  const wr = v5RewriteCard(memBase, rel, prev, kind || "decisions", oldKey, projectId, {
+    status: "superseded",
+    replacedBy: newKey,
+    progress: `\u5DF2\u88AB ${newKey} \u66FF\u4EE3${reason ? `\uFF08${reason}\uFF09` : ""}`
+  });
+  if (wr.ok !== true) return { ok: false, reason: wr.reason ?? "\u56DE\u5199\u65E7\u5361\u5931\u8D25" };
+  return { ok: true, key: oldKey, replacedBy: newKey, rel, backup: wr.backup };
+}
+function scanV5LegacyBacklog(memBase, info, errors = []) {
+  const items = [];
+  const specs = [
+    { kind: "decisions", dirRel: info?.decisionsDir },
+    { kind: "lessons", dirRel: info?.lessonsDir },
+    { kind: "goals", dirRel: info?.goalsDir }
+  ];
+  const dirs = /* @__PURE__ */ new Set();
+  for (const s of specs) {
+    if (typeof s.dirRel !== "string" || s.dirRel === "") continue;
+    const dirAbs = path12.resolve(memBase, s.dirRel);
+    const id = process.platform === "win32" ? dirAbs.toLowerCase() : dirAbs;
+    if (!v5SafeDir(memBase, s.dirRel) || dirs.has(id)) {
+      errors.push(`\u5361\u7247\u76EE\u5F55\u7F3A\u5931\u3001\u91CD\u590D\u6216\u4E0D\u5B89\u5168\uFF1A${s.dirRel}`);
+      continue;
+    }
+    dirs.add(id);
+    let names = [];
+    try {
+      names = fs10.readdirSync(dirAbs).filter((f) => f.endsWith(".md") && v5SafeKey(f.slice(0, -3))).sort();
+    } catch (err) {
+      errors.push(`\u626B\u63CF ${s.dirRel} \u5931\u8D25\uFF1A${err}`);
+      continue;
+    }
+    for (const fileName of names) {
+      const abs = path12.join(dirAbs, fileName);
+      const text = v5RegularFile(memBase, abs) ? readTextSafe2(abs) : void 0;
+      if (text === void 0) {
+        errors.push(`\u5361\u7247\u4E0D\u53EF\u8BFB\u6216\u4E0D\u5B89\u5168\uFF1A${s.dirRel}/${fileName}`);
+        continue;
+      }
+      const hdr = parseV5Header(text);
+      if (hdr.isV5) continue;
+      items.push({
+        kind: s.kind,
+        dirRel: s.dirRel,
+        key: fileName.replace(/\.md$/i, ""),
+        relPath: toGitRel(memBase, abs),
+        title: hdr.title || fileName.replace(/\.md$/i, "")
+      });
+    }
+  }
+  return items;
+}
+function readV5UpgradeProgress(memBase) {
+  const abs = path12.join(memBase, V5_UPGRADE_PROGRESS_REL);
+  if (!v5RegularFile(memBase, abs)) return void 0;
+  const raw = readTextSafe2(abs);
+  if (raw === void 0) return void 0;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : void 0;
+  } catch {
+    return void 0;
+  }
+}
+function nextV5UpgradeBatch(memBase, info, opts = {}) {
+  const batchSize = Math.max(1, Math.min(30, Number.isFinite(opts.batchSize) ? Math.floor(opts.batchSize) : 20));
+  const errors = [];
+  const backlog = scanV5LegacyBacklog(memBase, info, errors);
+  if (errors.length) return { ok: false, done: false, reason: errors.join("\uFF1B"), errors, batch: [] };
+  const prev = readV5UpgradeProgress(memBase);
+  const pending = new Set(backlog.map((item) => item.relPath));
+  const completedKeys = Array.isArray(prev?.completed) ? prev.completed.filter((p) => !pending.has(p)) : [];
+  const totalEver = Math.max(backlog.length + completedKeys.length, Number(prev?.totalInitial ?? 0));
+  const pid = typeof opts.projectId === "string" && V5_PROJECT_ID_RE.test(opts.projectId) ? opts.projectId : typeof info?.manifest?.projectId === "string" && V5_PROJECT_ID_RE.test(info.manifest.projectId) ? info.manifest.projectId : void 0;
+  const eligible = [];
+  const foreignMap = /* @__PURE__ */ new Map();
+  const corruptOrStale = [];
+  for (const item of backlog) {
+    const abs = path12.resolve(memBase, item.relPath);
+    const raw = v5RegularFile(memBase, abs) ? readTextSafe2(abs) : void 0;
+    if (raw === void 0) {
+      errors.push(`\u9884\u89C8\u5931\u8D25\uFF1A${item.relPath}`);
+      continue;
+    }
+    const diag2 = v5InspectCardFingerprint(raw, item.kind, item.key, pid);
+    if (diag2.state === "ok") {
+      eligible.push({ item, raw });
+    } else if (diag2.state === "foreign_project" || diag2.state === "foreign_project_stale_seal") {
+      const grp = foreignMap.get(diag2.oldProjectId) ?? {
+        projectId: diag2.oldProjectId,
+        total: 0,
+        sealOk: 0,
+        sealBad: 0,
+        sample: []
+      };
+      grp.total++;
+      if (diag2.sealOk) grp.sealOk++;
+      else grp.sealBad++;
+      if (grp.sample.length < 5) grp.sample.push(item.relPath);
+      foreignMap.set(diag2.oldProjectId, grp);
+    } else {
+      corruptOrStale.push({ relPath: item.relPath, key: item.key, state: diag2.state, reason: diag2.reason });
+    }
+  }
+  const batch = eligible.slice(0, batchSize).map(({ item, raw }) => {
+    const previewLines = raw.split(/\r?\n/).slice(0, 35).join("\n").slice(0, 1600);
+    return {
+      ...item,
+      preview: previewLines
+    };
+  });
+  const foreignProjectGroups = [...foreignMap.values()].sort((a, b) => b.total - a.total);
+  const blockedCount = backlog.length - eligible.length;
+  const progress = {
+    version: V5_PROTOCOL_VERSION,
+    status: backlog.length === 0 ? "done" : "running",
+    batchSize,
+    totalInitial: totalEver,
+    completedCount: completedKeys.length,
+    remainingCount: backlog.length,
+    completed: completedKeys,
+    updatedAt: formatLocalTime(/* @__PURE__ */ new Date())
+  };
+  if (errors.length) return { ok: false, done: false, reason: errors.join("\uFF1B"), errors, batch: [] };
+  const saved = writeFileAtomic2(path12.join(memBase, V5_UPGRADE_PROGRESS_REL), `${JSON.stringify(progress, null, 2)}
+`);
+  if (!saved.ok) return { ok: false, done: false, reason: saved.reason, batch: [] };
+  let hint;
+  if (foreignProjectGroups.length > 0) {
+    const top = foreignProjectGroups[0];
+    hint = `\u53D1\u73B0 ${blockedCount} \u5F20\u5F85\u8865\u8001\u5361\u56E0\u6307\u7EB9\u5C5E\u4E8E\u65E7\u9879\u76EE\u53F7\uFF08\u5982 ${top.projectId}\uFF1A${top.sealOk} \u5F20 seal \u5B8C\u597D` + (top.sealBad > 0 ? `\u3001${top.sealBad} \u5F20\u6B63\u6587\u66FE\u88AB\u4FEE\u6539\u81F4 seal \u5931\u914D` : "") + `\uFF09\u5DF2\u524D\u7F6E\u62E6\u622A\uFF0C\u672A\u653E\u5165 batch \u4EE5\u514D\u767D\u8017 token\u3002\u8BF7\u5148\u9884\u89C8\uFF1Aledger_migrate({ op: "rebind_project", fromProjectId: "${top.projectId}", apply: false })\uFF0C\u786E\u8BA4\u65E0\u8BEF\u540E\u4F20 apply: true \u91CD\u7B7E\uFF08\u542B seal \u5931\u914D\u5361\u65F6\u53EF\u6309\u9700\u52A0 allowStaleSeal: true\uFF09\uFF0C\u518D\u7EE7\u7EED op:"v5"\u3002`;
+  } else if (corruptOrStale.length > 0) {
+    hint = `\u6709 ${corruptOrStale.length} \u5F20\u8001\u5361\u6307\u7EB9\u635F\u574F\u6216\u5185\u5BB9\u6821\u9A8C\u4F4D\u5931\u914D\uFF0C\u5DF2\u524D\u7F6E\u8DF3\u8FC7\uFF0C\u8BF7\u5148\u6838\u67E5\u540E\u518D\u63D0\u4EA4\u3002`;
+  }
+  return {
+    ok: true,
+    done: backlog.length === 0,
+    batchSize,
+    totalInitial: totalEver,
+    completedCount: completedKeys.length,
+    remainingCount: backlog.length,
+    eligibleCount: eligible.length,
+    blockedCount,
+    ...blockedCount > 0 ? { blockedByFingerprint: true } : {},
+    ...foreignProjectGroups.length > 0 ? { foreignProjectGroups } : {},
+    ...corruptOrStale.length > 0 ? { corruptOrStale: corruptOrStale.slice(0, 20) } : {},
+    ...hint ? { hint } : {},
+    batch,
+    progressFile: V5_UPGRADE_PROGRESS_REL
+  };
+}
+function rebindV5ProjectCards(root, memBase, info, opts = {}) {
+  if (!isUnderReal2(root, memBase).ok) {
+    return { ok: false, reason: "\u8BB0\u5FC6\u76EE\u5F55\u4E0D\u5728\u9879\u76EE\u5185" };
+  }
+  const pid = projectOf(root) || (typeof info?.manifest?.projectId === "string" ? info.manifest.projectId : void 0);
+  if (!pid || !V5_PROJECT_ID_RE.test(pid)) {
+    return { ok: false, reason: "\u5F53\u524D\u9879\u76EE\u6E05\u5355\u7F3A\u5C11\u5408\u6CD5\u7684 16 \u4F4D projectId\uFF0C\u65E0\u6CD5\u6267\u884C\u91CD\u7B7E\u3002" };
+  }
+  const fromProjectId = typeof opts.fromProjectId === "string" ? opts.fromProjectId.trim().toLowerCase() : "";
+  if (!V5_PROJECT_ID_RE.test(fromProjectId)) {
+    return { ok: false, reason: "\u5FC5\u987B\u663E\u5F0F\u4F20\u5165\u5408\u6CD5\u7684 16 \u4F4D\u5341\u516D\u8FDB\u5236\u65E7\u9879\u76EE\u53F7 fromProjectId\uFF08\u5982 986e0f12f2c76b34\uFF09\u3002" };
+  }
+  if (fromProjectId === pid.toLowerCase()) {
+    return { ok: false, reason: `fromProjectId\uFF08${fromProjectId}\uFF09\u4E0E\u5F53\u524D\u9879\u76EE\u53F7\u76F8\u540C\uFF0C\u65E0\u9700\u91CD\u7B7E\u3002` };
+  }
+  const apply = opts.apply === true;
+  const allowStaleSeal = opts.allowStaleSeal === true;
+  const specs = [
+    { kind: "decisions", dirRel: info?.decisionsDir },
+    { kind: "lessons", dirRel: info?.lessonsDir },
+    { kind: "goals", dirRel: info?.goalsDir }
+  ];
+  const eligible = [];
+  const staleSeal = [];
+  const otherForeign = [];
+  const errors = [];
+  const dirs = /* @__PURE__ */ new Set();
+  for (const s of specs) {
+    if (typeof s.dirRel !== "string" || s.dirRel === "") continue;
+    const dirAbs = path12.resolve(memBase, s.dirRel);
+    const id = process.platform === "win32" ? dirAbs.toLowerCase() : dirAbs;
+    if (!v5SafeDir(memBase, s.dirRel) || dirs.has(id)) {
+      errors.push(`\u5361\u7247\u76EE\u5F55\u7F3A\u5931\u3001\u91CD\u590D\u6216\u4E0D\u5B89\u5168\uFF1A${s.dirRel}`);
+      continue;
+    }
+    dirs.add(id);
+    let names = [];
+    try {
+      names = fs10.readdirSync(dirAbs).filter((f) => f.endsWith(".md") && v5SafeKey(f.slice(0, -3))).sort();
+    } catch (err) {
+      errors.push(`\u626B\u63CF ${s.dirRel} \u5931\u8D25\uFF1A${err}`);
+      continue;
+    }
+    for (const fileName of names) {
+      const abs = path12.join(dirAbs, fileName);
+      const raw = v5RegularFile(memBase, abs) ? readTextSafe2(abs) : void 0;
+      if (raw === void 0) {
+        errors.push(`\u5361\u7247\u4E0D\u53EF\u8BFB\u6216\u4E0D\u5B89\u5168\uFF1A${s.dirRel}/${fileName}`);
+        continue;
+      }
+      const key = fileName.slice(0, -3);
+      const rel = toGitRel(memBase, abs);
+      const diag2 = v5InspectCardFingerprint(raw, s.kind, key, pid);
+      if (diag2.state === "foreign_project" || diag2.state === "foreign_project_stale_seal") {
+        if (diag2.oldProjectId.toLowerCase() !== fromProjectId) {
+          otherForeign.push({ relPath: rel, projectId: diag2.oldProjectId });
+          continue;
+        }
+        const entry = { kind: s.kind, key, relPath: rel, abs, raw, fpKey: diag2.fp.id.key, reason: diag2.reason };
+        if (diag2.sealOk) eligible.push(entry);
+        else staleSeal.push(entry);
+      }
+    }
+  }
+  if (errors.length > 0) {
+    return { ok: false, dryRun: !apply, fromProjectId, toProjectId: pid, reason: errors.join("\uFF1B"), errors };
+  }
+  if (!apply) {
+    return {
+      ok: true,
+      dryRun: true,
+      fromProjectId,
+      toProjectId: pid,
+      eligibleCount: eligible.length,
+      staleSealCount: staleSeal.length,
+      otherForeignCount: otherForeign.length,
+      eligible: eligible.slice(0, 30).map((e) => e.relPath),
+      staleSeal: staleSeal.map((e) => ({ relPath: e.relPath, reason: e.reason })),
+      hint: eligible.length === 0 && staleSeal.length === 0 ? `\u672A\u627E\u5230\u5C5E\u4E8E\u65E7\u9879\u76EE\u53F7 ${fromProjectId} \u7684\u5361\u7247\u3002` : `\u9884\u89C8\u5B8C\u6210\uFF1A${eligible.length} \u5F20 seal \u5B8C\u597D\u53EF\u7ACB\u5373\u91CD\u7B7E` + (staleSeal.length > 0 ? `\uFF1B\u53E6\u6709 ${staleSeal.length} \u5F20\u65E7 seal \u5931\u914D\uFF08\u9ED8\u8BA4\u8DF3\u8FC7\uFF0C\u82E5\u786E\u8BA4\u6B63\u6587\u53EF\u4FE1\u53EF\u4F20 allowStaleSeal: true \u4E00\u5E76\u91CD\u7B7E\uFF09` : "") + `\u3002\u786E\u8BA4\u6267\u884C\u8BF7\u4F20 apply: true\uFF08\u6BCF\u5F20\u5199\u524D\u81EA\u52A8\u5907\u4EFD\u5230 _backup/\uFF09\u3002`
+    };
+  }
+  const workList = allowStaleSeal ? [...eligible, ...staleSeal] : eligible;
+  const rebound = [];
+  const failed = [];
+  for (const item of workList) {
+    try {
+      const isV4Brand = /^\uFEFF?---\r?\n[\s\S]*?ledger-fp-front:/m.test(item.raw);
+      const stripped = applyFingerprint3(item.raw, void 0, { strip: true }).text;
+      const next = applyFingerprint3(
+        stripped,
+        { kind: item.kind, project: pid, key: item.fpKey },
+        isV4Brand ? { brand: "v4" } : void 0
+      ).text;
+      const check = readFingerprint3(next);
+      if (!check.ok || check.id.project !== pid || !verifySeal2(next, check).ok) {
+        failed.push({ relPath: item.relPath, reason: "\u91CD\u7B7E\u540E\u65B0\u6307\u7EB9\u81EA\u68C0\u5931\u8D25" });
+        continue;
+      }
+      const bk = backupBeforeWrite2({ memBase, rel: item.relPath, prevText: item.raw, forceHot: true });
+      if (!bk.ok) {
+        failed.push({ relPath: item.relPath, reason: `\u5907\u4EFD\u5931\u8D25\uFF1A${bk.reason}` });
+        continue;
+      }
+      if (!v5RegularFile(memBase, item.abs) || readTextSafe2(item.abs) !== item.raw) {
+        failed.push({ relPath: item.relPath, reason: "\u539F\u5361\u5DF2\u53D8\u66F4\uFF0C\u8BF7\u91CD\u8BD5" });
+        continue;
+      }
+      const wr = writeFileAtomic2(item.abs, next);
+      if (!wr.ok) {
+        failed.push({ relPath: item.relPath, reason: wr.reason ?? "\u5199\u5165\u5931\u8D25" });
+        continue;
+      }
+      rebound.push({ relPath: item.relPath, backup: bk.rel });
+    } catch (err) {
+      failed.push({ relPath: item.relPath, reason: String(err) });
+    }
+  }
+  const skippedStaleSeal = allowStaleSeal ? [] : staleSeal.map((e) => ({ relPath: e.relPath, reason: e.reason }));
+  return {
+    ok: failed.length === 0,
+    dryRun: false,
+    fromProjectId,
+    toProjectId: pid,
+    reboundCount: rebound.length,
+    failedCount: failed.length,
+    skippedStaleSealCount: skippedStaleSeal.length,
+    rebound: rebound.slice(0, 30),
+    ...failed.length > 0 ? { failed, reason: failed[0].reason } : {},
+    ...skippedStaleSeal.length > 0 ? { skippedStaleSeal } : {},
+    ...otherForeign.length > 0 ? { otherForeignCount: otherForeign.length } : {}
+  };
+}
+function commitV5UpgradeBatch(root, memBase, info, updates) {
+  if (!isUnderReal2(root, memBase).ok) {
+    return { ok: false, allCompleted: false, reason: "\u8BB0\u5FC6\u76EE\u5F55\u4E0D\u5728\u9879\u76EE\u5185" };
+  }
+  if (!Array.isArray(updates) || updates.length === 0) {
+    return { ok: false, reason: "updates \u4E3A\u7A7A \u2014\u2014 \u8BF7\u4F20\u5165\u672C\u6279\u5361\u7247\u7684 V5 \u62AC\u5934\u6570\u7EC4\u3002" };
+  }
+  const pid = projectOf(root);
+  const prev = readV5UpgradeProgress(memBase) ?? { completed: [], totalInitial: 0 };
+  const doneSet = new Set(Array.isArray(prev.completed) ? prev.completed : []);
+  const applied = [];
+  const failed = [];
+  const errors = [];
+  const backlog = scanV5LegacyBacklog(memBase, info, errors);
+  if (errors.length) return { ok: false, allCompleted: false, reason: errors.join("\uFF1B"), errors, appliedCount: 0, applied, failedCount: 0, failed };
+  const targets = new Map(backlog.map((item) => [item.relPath, item]));
+  for (const rel of targets.keys()) doneSet.delete(rel);
+  for (const u of updates) {
+    const relPath = typeof u?.relPath === "string" ? u.relPath.trim() : "";
+    const key = typeof u?.key === "string" ? u.key.trim() : "";
+    const kind = typeof u?.kind === "string" ? u.kind.trim() : "decisions";
+    const dirRel = kind === "lessons" ? info?.lessonsDir : kind === "goals" ? info?.goalsDir : info?.decisionsDir;
+    const targetRel = relPath !== "" ? relPath.replace(/\\/g, "/").replace(/^\.\//, "") : dirRel && v5SafeKey(key) ? toGitRel(memBase, path12.resolve(memBase, dirRel, `${key}.md`)) : "";
+    if (targetRel === "") {
+      failed.push({ key: key || "(unknown)", reason: "\u7F3A\u5C11 relPath \u6216 kind+key" });
+      continue;
+    }
+    const item = targets.get(targetRel);
+    if (!item || key && key !== item.key || u.kind !== void 0 && kind !== item.kind) {
+      failed.push({ key: key || targetRel, reason: `\u4E0D\u5728\u5F85\u8FC1\u79FB\u5361\u7247\u4E2D\u6216\u8EAB\u4EFD\u4E0D\u7B26\uFF1A${targetRel}` });
+      continue;
+    }
+    const abs = path12.resolve(memBase, targetRel);
+    const raw = v5RegularFile(memBase, abs) ? readTextSafe2(abs) : void 0;
+    if (raw === void 0 || parseV5Header(raw).isV5) {
+      failed.push({ key: key || targetRel, reason: "\u8BFB\u53D6\u5931\u8D25\u6216\u5361\u7247\u5DF2\u7ECF\u5347\u7EA7" });
+      continue;
+    }
+    const status = v5NormalizeStatus(u.status);
+    if (status === void 0) {
+      failed.push({ key: key || targetRel, reason: `\u975E\u6CD5 status\uFF1A${String(u.status)}\uFF08\u9700\u4E3A 11 \u6001\u4E4B\u4E00\uFF09` });
+      continue;
+    }
+    const cardKey = item.key;
+    const wr = v5RewriteCard(memBase, targetRel, raw, item.kind, cardKey, pid, { ...u, status });
+    if (wr.ok !== true) {
+      failed.push({ key: cardKey, reason: wr.reason ?? "\u5199\u5165\u5931\u8D25" });
+      continue;
+    }
+    doneSet.add(targetRel);
+    targets.delete(targetRel);
+    applied.push({ key: cardKey, relPath: targetRel, status });
+  }
+  const remaining = scanV5LegacyBacklog(memBase, info, errors);
+  const complete = !errors.length && !failed.length && !remaining.length;
+  const progress = {
+    version: V5_PROTOCOL_VERSION,
+    status: complete ? "done" : "running",
+    totalInitial: Math.max(doneSet.size + remaining.length, Number(prev.totalInitial ?? 0)),
+    completedCount: doneSet.size,
+    remainingCount: remaining.length,
+    completed: [...doneSet],
+    updatedAt: formatLocalTime(/* @__PURE__ */ new Date())
+  };
+  const saved = writeFileAtomic2(path12.join(memBase, V5_UPGRADE_PROGRESS_REL), `${JSON.stringify(progress, null, 2)}
+`);
+  if (!saved.ok) errors.push(`\u8FDB\u5EA6\u5199\u5165\u5931\u8D25\uFF1A${saved.reason}`);
+  return {
+    ok: !failed.length && !errors.length,
+    ...errors.length ? { reason: errors.join("\uFF1B"), errors } : failed.length ? { reason: failed[0].reason } : {},
+    appliedCount: applied.length,
+    failedCount: failed.length,
+    applied,
+    failed,
+    remainingCount: remaining.length,
+    allCompleted: complete && saved.ok,
+    progressFile: V5_UPGRADE_PROGRESS_REL
+  };
+}
+
+// packages/core/src/cards.js
 var SAFE_CARD_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+var REPEATED_FIELDS = /* @__PURE__ */ new Set(["\u76F8\u5173\u6587\u4EF6", "\u5173\u952E\u7ED3\u679C", "\u6559\u8BAD"]);
 function isSafeCardKey(key) {
   return typeof key === "string" && SAFE_CARD_KEY_RE.test(key) && !key.includes("..");
 }
@@ -3953,16 +5212,16 @@ function validateCardFields(fields) {
     if (typeof v === "object") {
       return { ok: false, error: `\u5B57\u6BB5\u300C${key}\u300D\u7684\u503C\u4E0D\u652F\u6301\u5D4C\u5957\u5BF9\u8C61\u6216\u6570\u7EC4\uFF0C\u8BF7\u4F7F\u7528\u7EAF\u6587\u672C\u3002` };
     }
-    const val = String(v).replace(/\r?\n/g, " ").trim();
+    const val = REPEATED_FIELDS.has(key) ? String(v).trim() : String(v).replace(/[\r\n]+/g, " ").trim();
     if (val !== "") clean[key] = val;
   }
   return { ok: true, fields: clean };
 }
 function getCardDir(projectRoot, manifest, kind) {
   const paths = resolveProjectPaths(projectRoot, manifest);
-  if (kind === "decisions") return paths.decisionsDir || path11.join(paths.memoryRoot, "decisions");
-  if (kind === "goals") return paths.goalsDir || path11.join(paths.memoryRoot, "goals");
-  if (kind === "lessons") return paths.lessonsDir || path11.join(paths.memoryRoot, "lessons");
+  if (kind === "decisions") return paths.decisionsDir || path13.join(paths.memoryRoot, "decisions");
+  if (kind === "goals") return paths.goalsDir || path13.join(paths.memoryRoot, "goals");
+  if (kind === "lessons") return paths.lessonsDir || path13.join(paths.memoryRoot, "lessons");
   throw new Error(`\u4E0D\u652F\u6301\u7684\u5361\u7247\u7C7B\u578B: ${kind}`);
 }
 var GOAL_STATUS_LABEL = {
@@ -3984,9 +5243,19 @@ function normalizeGoalStatusLabel(rawStatus) {
   if (/放弃|作废|废弃|取消|dropped|deprecated/i.test(s)) return GOAL_STATUS_LABEL.dropped;
   return GOAL_STATUS_LABEL.active;
 }
+function splitCardHeader(clean) {
+  const front = clean.match(/^---\n[\s\S]*?\n---(?:\n|$)/)?.[0] || "";
+  const text = clean.slice(front.length).trimStart();
+  const heading = text.match(/^#{1,3}[ \t]+[^\n]*(?:\n|$)/)?.[0] || "";
+  const tail = text.slice(heading.length);
+  const callout = tail.match(/^(?:[ \t]*\n)*(?=>[ \t]*\*\*V5抬头\*\*)(?:>[ \t]*\*\*(?:V5抬头|范围与触发|替代关系|结论与边界|进度与去向|为何如此[^*\n]*)\*\*[ \t]*[:：][^\n]*(?:\n|$))+(?:[ \t]*---[ \t]*(?:\n|$))?/)?.[0] || "";
+  return { front, heading, callout, rest: tail.slice(callout.length) };
+}
 function parseCardContent(rawText, fallbackKey = "") {
   const clean = stripFingerprints(rawText || "").trim();
-  const lines = clean.split(/\r?\n/);
+  const v5 = parseV5Header(rawText);
+  const { heading, rest } = splitCardHeader(clean);
+  const lines = (heading + rest).split("\n");
   let title = fallbackKey;
   let startIdx = 0;
   const fields = {};
@@ -4040,7 +5309,8 @@ function parseCardContent(rawText, fallbackKey = "") {
     if (fm) {
       const k = fm[1].trim();
       const v = fm[2].trim();
-      fields[k] = v;
+      fields[k] = REPEATED_FIELDS.has(k) && fields[k] ? `${fields[k]}
+${v}` : v;
       if (k === "title" && v) title = v;
       if (k === "\u6807\u9898" && v) title = v;
       if (k === "parent") fields["\u7236\u76EE\u6807"] = v === "-" || v === "\u65E0" ? "" : v;
@@ -4051,7 +5321,8 @@ function parseCardContent(rawText, fallbackKey = "") {
   }
   const body = lines.slice(bodyStart).join("\n").trim();
   const statusText = `${title} ${fields["\u72B6\u6001"] || ""} ${fields["status"] || ""}`;
-  const isDeprecated = /作废|deprecated|已废弃|已放弃|已取消/i.test(statusText);
+  const isRetired = v5.status === "superseded" || v5.status === "deprecated";
+  const isDeprecated = v5.isV5 ? isRetired : /作废|deprecated|已废弃|已放弃|已取消/i.test(statusText);
   const starFromField = typeof fields["\u661F\u7EA7"] === "string" ? (fields["\u661F\u7EA7"].match(/★/g) || []).length || Number(fields["\u661F\u7EA7"]) || 0 : Number(fields["\u661F\u7EA7"] || fields["stars"] || 0);
   const starCount = (title.match(/★/g) || []).length || starFromField;
   return {
@@ -4059,6 +5330,10 @@ function parseCardContent(rawText, fallbackKey = "") {
     title,
     fields,
     body,
+    v5,
+    v5Status: v5.status,
+    replacedBy: v5.replacedBy,
+    isRetired,
     isDeprecated,
     stars: Math.min(5, Math.max(0, starCount)),
     rawClean: clean
@@ -4068,6 +5343,7 @@ function renderCardMarkdown(kind, key, { title, fields = {}, body = "" }) {
   const oneLine = (v) => String(v ?? "").replace(/\s*\r?\n\s*/g, " ").trim();
   const safeTitle = oneLine(title || key);
   const f = fields && typeof fields === "object" ? { ...fields } : {};
+  const repeated = (label) => String(f[label] ?? "").split(/[\r\n]+/).map(oneLine).filter(Boolean).map((v) => `- ${label}: ${v}`);
   if (kind === "goals") {
     const statusLabel = normalizeGoalStatusLabel(f["\u72B6\u6001"] || f["status"]);
     const parentVal = oneLine(f["\u7236\u76EE\u6807"] || f["parent"] || "");
@@ -4078,8 +5354,7 @@ function renderCardMarkdown(kind, key, { title, fields = {}, body = "" }) {
       `- title: ${safeTitle.replace(new RegExp(`^${key}\\s*[\xB7\\-:]\\s*`), "") || safeTitle}`,
       `- \u66F4\u65B0\u4E8E: ${updatedAt}`
     ];
-    if (oneLine(f["\u5173\u952E\u7ED3\u679C"])) lines.push(`- \u5173\u952E\u7ED3\u679C: ${oneLine(f["\u5173\u952E\u7ED3\u679C"])}`);
-    if (oneLine(f["\u6559\u8BAD"])) lines.push(`- \u6559\u8BAD: ${oneLine(f["\u6559\u8BAD"])}`);
+    lines.push(...repeated("\u5173\u952E\u7ED3\u679C"), ...repeated("\u6559\u8BAD"));
     const skip = /* @__PURE__ */ new Set(["\u72B6\u6001", "status", "\u7236\u76EE\u6807", "parent", "title", "\u66F4\u65B0\u4E8E", "updated", "\u5173\u952E\u7ED3\u679C", "\u6559\u8BAD", "\u65E5\u671F"]);
     for (const [k, v] of Object.entries(f)) {
       if (!skip.has(k) && oneLine(v) !== "") lines.push(`- ${k}: ${oneLine(v)}`);
@@ -4103,7 +5378,7 @@ function renderCardMarkdown(kind, key, { title, fields = {}, body = "" }) {
     if (oneLine(f["\u51FA\u5904"])) lines.push(`- \u51FA\u5904: ${oneLine(f["\u51FA\u5904"])}`);
     if (oneLine(f["\u6B63\u89E3"])) lines.push(`- \u6B63\u89E3: ${oneLine(f["\u6B63\u89E3"])}`);
     if (oneLine(f["\u9002\u7528\u8303\u56F4"])) lines.push(`- \u9002\u7528\u8303\u56F4: ${oneLine(f["\u9002\u7528\u8303\u56F4"])}`);
-    if (oneLine(f["\u76F8\u5173\u6587\u4EF6"])) lines.push(`- \u76F8\u5173\u6587\u4EF6: ${oneLine(f["\u76F8\u5173\u6587\u4EF6"])}`);
+    lines.push(...repeated("\u76F8\u5173\u6587\u4EF6"));
     const atVal = oneLine(f["\u65F6\u95F4"] || f["\u65E5\u671F"] || formatLocalTime(/* @__PURE__ */ new Date(), false).slice(0, 10));
     lines.push(`- \u65F6\u95F4: ${atVal}`);
     const skip = /* @__PURE__ */ new Set(["\u7C7B\u578B", "\u5206\u7C7B", "kind", "\u6807\u9898", "\u73B0\u8C61", "\u6839\u56E0", "\u51FA\u5904", "\u6B63\u89E3", "\u9002\u7528\u8303\u56F4", "\u76F8\u5173\u6587\u4EF6", "\u65F6\u95F4", "\u65E5\u671F"]);
@@ -4125,19 +5400,33 @@ function renderCardMarkdown(kind, key, { title, fields = {}, body = "" }) {
   if (body && String(body).trim() !== "") parts.push("", String(body).trim());
   return parts.join("\n") + "\n";
 }
-function listCards(projectRoot, kind) {
+function checkCardFingerprint(raw, kind, key, projectId) {
+  const fp = readFingerprint3(raw);
+  if (!fp.ok) return fp.all || fp.corrupt ? fp : { ok: true };
+  if (projectId && fp.id.project !== projectId || fp.id.kind && fp.id.kind !== kind || fp.id.key !== key) {
+    return { ok: false, reason: `\u539F\u6307\u7EB9\u4E0E\u9879\u76EE\u3001\u5361\u7C7B\u6216\u952E\u4E0D\u7B26\uFF1A${kind}/${key}` };
+  }
+  if (fp.seal) {
+    const seal = verifySeal2(raw, fp);
+    if (!seal.ok) return seal;
+  }
+  return fp;
+}
+function listCards(projectRoot, kind, { includeRetired = false } = {}) {
   const manifest = readManifest(projectRoot);
   if (!manifest) return [];
   const dir = getCardDir(projectRoot, manifest, kind);
-  if (!fs9.existsSync(dir)) return [];
-  const entries = fs9.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith(".md") && !e.name.startsWith("_") && e.name.toUpperCase() !== "INDEX.MD").sort((a, b) => a.name.localeCompare(b.name, "zh-CN", { numeric: true }));
+  if (!fs11.existsSync(dir)) return [];
+  const entries = fs11.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith(".md") && !e.name.startsWith("_") && e.name.toUpperCase() !== "INDEX.MD").sort((a, b) => a.name.localeCompare(b.name, "zh-CN", { numeric: true }));
   const cards = [];
   for (const ent of entries) {
     const key = ent.name.replace(/\.md$/i, "");
-    const absPath = path11.join(dir, ent.name);
-    const raw = readTextSafe(absPath) || "";
-    const stat = fs9.statSync(absPath);
+    const absPath = path13.join(dir, ent.name);
+    const raw = readLocalCard(absPath, { manifest }, kind);
+    if (raw === void 0) continue;
+    const stat = fs11.statSync(absPath);
     const parsed = parseCardContent(raw, key);
+    if (!includeRetired && parsed.isRetired) continue;
     cards.push({
       kind,
       key,
@@ -4157,12 +5446,12 @@ function readCard(projectRoot, kind, key) {
   if (!manifest) throw new Error("\u9879\u76EE\u5C1A\u672A\u521D\u59CB\u5316\u53F0\u8D26\u3002");
   const paths = resolveProjectPaths(projectRoot, manifest);
   const dir = getCardDir(projectRoot, manifest, kind);
-  let filePath = path11.join(dir, `${key}.md`);
+  let filePath = path13.join(dir, `${key}.md`);
   if (!isUnderReal(dir, filePath)) throw new Error("\u5B89\u5168\u62D2\u7EDD\uFF1A\u5361\u7247\u8DEF\u5F84\u8D8A\u754C\u3002");
   let relocated = false;
   let actualRelPath = null;
   let warning = null;
-  if (!fs9.existsSync(filePath)) {
+  if (!fs11.existsSync(filePath)) {
     const hit = locateRelocatedMemoryFile(paths.memoryRoot, manifest.projectId, kind, key);
     if (!hit) return null;
     filePath = hit.absPath;
@@ -4172,8 +5461,10 @@ function readCard(projectRoot, kind, key) {
   }
   const guard = refuseMemoryRoleCollision(paths.memoryRoot, manifest, kind, filePath, { writing: false });
   if (!guard.ok) throw new Error(guard.reason);
-  const raw = readTextSafe(filePath) || "";
-  const stat = fs9.statSync(filePath);
+  const raw = fs11.readFileSync(filePath, "utf8");
+  const fp = checkCardFingerprint(raw, kind, key, manifest.projectId);
+  if (!fp.ok) throw new Error(fp.reason);
+  const stat = fs11.statSync(filePath);
   const parsed = parseCardContent(raw, key);
   return {
     kind,
@@ -4189,21 +5480,37 @@ function readCard(projectRoot, kind, key) {
     ...parsed
   };
 }
-function nextCardKey(projectRoot, kind) {
-  const prefix = kind === "decisions" ? "D" : kind === "goals" ? "g" : "L";
-  const cards = listCards(projectRoot, kind);
-  let maxNum = 0;
-  const re = new RegExp(`^${prefix}(\\d+)$`, "i");
-  for (const c of cards) {
-    const m = c.key.match(re);
-    if (m) maxNum = Math.max(maxNum, Number(m[1]));
-  }
-  return `${prefix}${maxNum + 1}`;
-}
-function writeCard(projectRoot, kind, key, payload = {}) {
+function nextCardKey(projectRoot, kind, type) {
+  const prefix = kind === "decisions" ? "D" : kind === "goals" ? "g" : type === "\u7ECF\u9A8C" ? "E" : "L";
   const manifest = readManifest(projectRoot);
   if (!manifest) throw new Error("\u9879\u76EE\u5C1A\u672A\u521D\u59CB\u5316\u53F0\u8D26\u3002");
-  const finalKey = key || nextCardKey(projectRoot, kind);
+  const dir = getCardDir(projectRoot, manifest, kind);
+  let maxNum = 0;
+  const re = new RegExp(`^${prefix}(\\d+)\\.md$`, "i");
+  for (const name of fs11.existsSync(dir) ? fs11.readdirSync(dir) : []) {
+    const m = name.match(re);
+    if (m) maxNum = Math.max(maxNum, Number(m[1]));
+  }
+  if (!Number.isSafeInteger(maxNum + 1)) throw new Error("\u65E0\u6CD5\u5B89\u5168\u5206\u914D\u4E0B\u4E00\u5F20\u5361\u7247\u7F16\u53F7\u3002");
+  return `${prefix}${maxNum + 1}`;
+}
+function preserveCardHeader(markdown, previous) {
+  if (!previous) return markdown;
+  const old = splitCardHeader(previous.rawClean);
+  const next = splitCardHeader(markdown);
+  const front = next.front || old.front;
+  const callout = next.callout || old.callout;
+  const heading = next.heading || (callout ? old.heading : "");
+  return [front, heading, callout, next.rest].filter(Boolean).map((s) => s.endsWith("\n") ? s : `${s}
+`).join("");
+}
+function writeCard(projectRoot, kind, key, payload = {}) {
+  return withProjectWriter(projectRoot, () => writeCardLocked(projectRoot, kind, key, payload));
+}
+function writeCardLocked(projectRoot, kind, key, payload) {
+  const manifest = readManifest(projectRoot);
+  if (!manifest) throw new Error("\u9879\u76EE\u5C1A\u672A\u521D\u59CB\u5316\u53F0\u8D26\u3002");
+  const finalKey = key || nextCardKey(projectRoot, kind, payload.fields?.["\u7C7B\u578B"]);
   if (!isSafeCardKey(finalKey)) throw new Error(`\u975E\u6CD5\u5361\u7247\u7F16\u53F7: ${finalKey}`);
   if (payload.expectedKey && payload.expectedKey !== finalKey) {
     return {
@@ -4213,15 +5520,14 @@ function writeCard(projectRoot, kind, key, payload = {}) {
   }
   const paths = resolveProjectPaths(projectRoot, manifest);
   const dir = getCardDir(projectRoot, manifest, kind);
-  ensureDir(dir);
-  const filePath = path11.join(dir, `${finalKey}.md`);
+  const filePath = path13.join(dir, `${finalKey}.md`);
   if (!isUnderReal(dir, filePath)) throw new Error("\u5B89\u5168\u62D2\u7EDD\uFF1A\u5361\u7247\u8DEF\u5F84\u8D8A\u754C\u3002");
   const guard = refuseMemoryRoleCollision(paths.memoryRoot, manifest, kind, filePath, { writing: true });
   if (!guard.ok) return { ok: false, error: guard.reason };
-  const exists = fs9.existsSync(filePath);
-  const prevRaw = exists ? fs9.readFileSync(filePath, "utf8") : "";
+  const exists = fs11.existsSync(filePath);
+  const prevRaw = exists ? fs11.readFileSync(filePath, "utf8") : "";
   const prevEtag = exists ? computeEtag(prevRaw) : null;
-  if (payload.ifMatch && exists && payload.ifMatch !== prevEtag) {
+  if (payload.ifMatch && payload.ifMatch !== prevEtag) {
     return {
       ok: false,
       conflict: true,
@@ -4229,26 +5535,101 @@ function writeCard(projectRoot, kind, key, payload = {}) {
       currentEtag: prevEtag
     };
   }
+  const fp = checkCardFingerprint(prevRaw, kind, finalKey, manifest.projectId);
+  if (!fp.ok) return { ok: false, error: fp.reason };
+  const previous = exists ? parseCardContent(prevRaw, finalKey) : null;
+  const reason = String(payload.reason ?? "").replace(/[\r\n]+/g, " ").trim();
+  let patch = payload.v5;
+  if (patch !== void 0 && (!patch || typeof patch !== "object" || Array.isArray(patch))) {
+    return { ok: false, error: "v5 \u5FC5\u987B\u4E3A\u62AC\u5934\u5B57\u6BB5\u5BF9\u8C61\u3002" };
+  }
+  if (previous?.v5.legacy && patch?.legacy && patch.status === "legacy") patch = void 0;
   let markdown;
   if (typeof payload.content === "string" && payload.content.trim() !== "" && !payload.fields) {
-    markdown = payload.content.trim() + "\n";
+    markdown = stripFingerprints(payload.content).trim() + "\n";
+  } else if (previous && !payload.fields && (!payload.title || payload.title === previous.title) && payload.body === void 0 && !payload.status) {
+    markdown = previous.rawClean + "\n";
   } else {
     const validated = validateCardFields(payload.fields);
     if (!validated.ok) {
       return { ok: false, error: validated.error };
     }
-    const existingFields = exists && payload.preserveUnknownFields !== false ? parseCardContent(prevRaw, finalKey).fields : {};
+    const existingFields = previous && payload.preserveUnknownFields !== false ? previous.fields : {};
     const fields = { ...existingFields, ...validated.fields };
+    for (const name of ["\u73B0\u8C61", "\u6B63\u89E3", "\u9002\u7528\u8303\u56F4", "\u76F8\u5173\u6587\u4EF6", "\u5173\u952E\u7ED3\u679C", "\u6559\u8BAD"]) {
+      if (payload.fields?.[name] === "") delete fields[name];
+    }
     if (!fields["\u65E5\u671F"] && !exists) fields["\u65E5\u671F"] = formatLocalTime(/* @__PURE__ */ new Date(), false).slice(0, 10);
-    if (kind === "goals" && !fields["\u72B6\u6001"]) fields["\u72B6\u6001"] = payload.status || "\u8FDB\u884C\u4E2D";
+    if (kind === "goals") {
+      fields["\u72B6\u6001"] = payload.status || validated.fields["\u72B6\u6001"] || validated.fields.status || fields["\u72B6\u6001"] || "\u8FDB\u884C\u4E2D";
+      if (validated.fields.parent && !validated.fields["\u7236\u76EE\u6807"]) fields["\u7236\u76EE\u6807"] = validated.fields.parent;
+    }
     markdown = renderCardMarkdown(kind, finalKey, {
-      title: payload.title || finalKey,
+      title: payload.title || validated.fields["\u6807\u9898"] || validated.fields.title || previous?.title || finalKey,
       fields,
-      body: payload.body ?? payload.content ?? ""
+      body: payload.body ?? (payload.content === previous?.rawClean ? previous?.body : payload.content) ?? previous?.body ?? ""
     });
+    if (previous) {
+      const prior = splitCardHeader(previous.rawClean);
+      const text = prior.heading + prior.rest;
+      const at = text.search(/^##\s+(?:目标\s+|经验\s+|教训\s+|D\d+\b)/m);
+      if (at > 0) markdown = text.slice(0, at) + markdown;
+    }
+  }
+  markdown = preserveCardHeader(markdown, previous);
+  const header = parseV5Header(markdown);
+  if (!exists && manifest.protocolVersion >= 5 && !header.isV5) patch ??= {};
+  if (reason && exists && !patch?.progress) {
+    const action = patch?.status === "deprecated" ? "\u5DF2\u9000\u5F79" : "\u5DF2\u7EA0\u504F";
+    patch = { ...patch, progress: `${action}\uFF1A${reason}` };
+  }
+  if (kind === "lessons" && previous && (patch || header.isV5)) {
+    const next = parseCardContent(markdown, finalKey);
+    const oldFix = previous.fields["\u6B63\u89E3"] || previous.title;
+    const newFix = next.fields["\u6B63\u89E3"] || next.title;
+    if (!patch?.summary && newFix !== oldFix && (reason || header.summary === oldFix)) {
+      patch = { ...patch, summary: newFix };
+    }
+    const oldCause = previous.fields["\u6839\u56E0"] || previous.fields["\u51FA\u5904"];
+    const newCause = next.fields["\u6839\u56E0"] || next.fields["\u51FA\u5904"];
+    if (!patch?.rationale && newCause && newCause !== oldCause && (reason || header.rationale === oldCause)) {
+      patch = { ...patch, rationale: newCause };
+    }
+    if (patch?.scope === void 0 && previous.fields["\u9002\u7528\u8303\u56F4"] !== next.fields["\u9002\u7528\u8303\u56F4"]) {
+      patch = { ...patch, scope: next.fields["\u9002\u7528\u8303\u56F4"] ? [next.fields["\u9002\u7528\u8303\u56F4"]] : [] };
+    }
+    if (patch?.files === void 0 && previous.fields["\u76F8\u5173\u6587\u4EF6"] !== next.fields["\u76F8\u5173\u6587\u4EF6"]) {
+      patch = { ...patch, files: next.fields["\u76F8\u5173\u6587\u4EF6"]?.split("\n") || [] };
+    }
+  }
+  if (patch?.status !== void 0 && !v5NormalizeStatus(patch.status)) return { ok: false, error: "\u975E\u6CD5 V5 status\u3002" };
+  if (patch?.confidence !== void 0 && !V5_CONFIDENCE_LIST.includes(patch.confidence)) return { ok: false, error: "\u975E\u6CD5 V5 confidence\u3002" };
+  const status = v5NormalizeStatus(patch?.status) || (header.isV5 ? header.status : "active");
+  const label = patch?.customLabel ?? header.customLabel;
+  if (patch && status === "custom" && (typeof label !== "string" || !label.trim() || /[\r\n`）]/.test(label))) {
+    return { ok: false, error: "\u81EA\u5B9A\u4E49\u72B6\u6001\u9700\u8981 customLabel\u3002" };
+  }
+  const supersedes = v5NormalizeList(patch?.supersedes, 8).filter((oldKey) => !previous?.v5.supersedes.includes(oldKey));
+  for (const oldKey of supersedes) {
+    if (!isSafeCardKey(oldKey) || oldKey.toLowerCase() === finalKey.toLowerCase()) {
+      return { ok: false, error: `\u975E\u6CD5\u66FF\u4EE3\u76EE\u6807\uFF1A${oldKey}` };
+    }
+    const oldGuard = refuseMemoryRoleCollision(paths.memoryRoot, manifest, kind, path13.join(dir, `${oldKey}.md`), { writing: true });
+    if (!oldGuard.ok) return { ok: false, error: oldGuard.reason };
   }
   const settings = resolveEffectiveSettings(manifest);
-  const finalRaw = settings.autoStampFingerprint && manifest.projectId ? stampFingerprint(markdown, { kind, project: manifest.projectId, key: finalKey, brand: fingerprintBrandOf(manifest) }) : markdown;
+  const identity2 = fp.id || settings.autoStampFingerprint && manifest.projectId ? { kind, project: manifest.projectId || fp.id.project, key: finalKey } : void 0;
+  const brand = fp.id ? extractFingerprint(prevRaw)?.brand : fingerprintBrandOf(manifest);
+  let finalRaw = identity2 ? stampFingerprint(markdown, { ...identity2, brand }) : markdown;
+  if (patch) {
+    finalRaw = applyV5HeaderToText(finalRaw, { ...patch, status }, identity2);
+    markdown = stripFingerprints(finalRaw).trimEnd() + "\n";
+  }
+  const v5 = parseV5Header(finalRaw);
+  const verified = checkCardFingerprint(finalRaw, kind, finalKey, manifest.projectId);
+  if (!verified.ok || identity2 && !verified.seal || patch && v5.status !== status) {
+    return { ok: false, error: verified.reason || "\u65B0\u62AC\u5934\u6216\u6307\u7EB9\u6821\u9A8C\u5931\u8D25\u3002" };
+  }
   if (payload.preview) {
     return {
       ok: true,
@@ -4256,27 +5637,50 @@ function writeCard(projectRoot, kind, key, payload = {}) {
       kind,
       key: finalKey,
       formatted: markdown,
+      v5,
+      v5Status: v5.status,
       etag: computeEtag(finalRaw)
     };
   }
   let backupPath = null;
-  if (exists && payload.createBackup !== false) {
+  if (exists && (payload.createBackup !== false || patch || previous.v5.isV5)) {
     const bak = backupBeforeWrite(paths.memoryRoot, filePath, kind);
-    backupPath = bak?.backupPath || null;
+    if (!bak.ok || bak.skipped) return { ok: false, error: `\u5907\u4EFD\u5931\u8D25\uFF1A${bak.error || "\u539F\u5361\u5DF2\u53D8\u66F4"}` };
+    backupPath = bak.backupPath;
+  }
+  if (readTextSafe(filePath) !== (exists ? prevRaw : null)) {
+    return { ok: false, conflict: true, error: "\u539F\u5361\u5DF2\u53D8\u66F4\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6\u3002" };
   }
   writeFileAtomic(filePath, finalRaw);
+  const supersedeResults = supersedes.map((oldKey) => ({
+    key: oldKey,
+    ...markV5CardSuperseded({
+      memBase: paths.memoryRoot,
+      dirRel: path13.relative(paths.memoryRoot, dir),
+      kind,
+      oldKey,
+      newKey: finalKey,
+      projectId: manifest.projectId,
+      reason
+    })
+  }));
   return {
     ok: true,
     kind,
     key: finalKey,
+    v5,
+    v5Status: v5.status,
+    supersedeResults,
+    superseded: supersedeResults.filter((s) => s.ok).map((s) => s.key),
+    ...supersedeResults.some((s) => !s.ok) ? { partial: true, warning: "\u4E3B\u5361\u5DF2\u4FDD\u5B58\uFF0C\u90E8\u5206\u65E7\u5361\u56DE\u5199\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5 supersedeResults\u3002" } : {},
     absPath: filePath,
     etag: computeEtag(finalRaw),
     created: !exists,
     backupPath
   };
 }
-function renderGoalTree(projectRoot) {
-  const goals = listCards(projectRoot, "goals");
+function renderGoalTree(projectRoot, { includeRetired = false } = {}) {
+  const goals = listCards(projectRoot, "goals", { includeRetired }).filter((g) => includeRetired || v5StatusSpecOf(g.v5.status).inRegularMap);
   if (goals.length === 0) return { goals: [], markdown: "\uFF08\u5F53\u524D\u65E0\u76EE\u6807\u6811\u5361\u7247\uFF09" };
   const byKey = new Map(goals.map((g) => [g.key, { ...g, children: [] }]));
   const roots = [];
@@ -4291,7 +5695,7 @@ function renderGoalTree(projectRoot) {
   const lines = [];
   function walk(node, depth) {
     const indent = "  ".repeat(depth);
-    const status = node.fields["\u72B6\u6001"] || node.fields["status"] || "\u8FDB\u884C\u4E2D";
+    const status = node.v5.isV5 && node.v5.status !== "active" ? node.v5.statusLabel : node.fields["\u72B6\u6001"] || node.fields["status"] || "\u8FDB\u884C\u4E2D";
     const icon = /完成|done/i.test(status) ? "\u2705" : /作废|取消/i.test(status) ? "\u{1F6AB}" : /阻塞|blocked/i.test(status) ? "\u26D4" : "\u{1F3AF}";
     lines.push(`${indent}- ${icon} **${node.key}** \xB7 ${node.title.replace(new RegExp(`^${node.key}\\s*[\xB7\\-:]\\s*`), "")}\uFF08${status}\uFF09`);
     for (const child of node.children) walk(child, depth + 1);
@@ -4299,10 +5703,10 @@ function renderGoalTree(projectRoot) {
   for (const r of roots) walk(r, 0);
   return { goals, markdown: lines.join("\n") };
 }
-function buildCardIndex(projectRoot, kind = "decisions", { modelScores = {}, writeCache = true } = {}) {
+function buildCardIndex(projectRoot, kind = "decisions", { modelScores = {}, writeCache = true, includeRetired = false } = {}) {
   const manifest = readManifest(projectRoot);
   if (!manifest) throw new Error("\u9879\u76EE\u5C1A\u672A\u521D\u59CB\u5316\u53F0\u8D26\u3002");
-  const cards = listCards(projectRoot, kind);
+  const cards = listCards(projectRoot, kind, { includeRetired }).filter((c) => includeRetired || v5StatusSpecOf(c.v5.status).weightMultiplier > 0);
   const now = Date.now();
   const ranked = cards.map((card) => {
     const ageDays = Math.max(0, (now - card.mtimeMs) / 864e5);
@@ -4311,12 +5715,15 @@ function buildCardIndex(projectRoot, kind = "decisions", { modelScores = {}, wri
     const starScore = card.stars / 5;
     const modelScore = Number.isFinite(Number(modelScores[card.key])) ? Math.max(0, Math.min(1, Number(modelScores[card.key]))) : 0.5;
     let total = modelScore * 3 + recencyScore * 1.5 + stabilityScore * 0.8 + starScore * 1;
-    if (card.isDeprecated) total *= 0.15;
+    if (card.v5.isV5) total *= v5StatusSpecOf(card.v5.status).weightMultiplier;
+    else if (card.isDeprecated) total *= 0.15;
     return {
       key: card.key,
       title: card.title,
       score: Number(total.toFixed(3)),
       stars: card.stars,
+      v5Status: card.v5.status,
+      statusLabel: card.v5.isV5 ? card.v5.statusLabel : card.isDeprecated ? "\u5DF2\u4F5C\u5E9F" : "\u751F\u6548",
       isDeprecated: card.isDeprecated,
       updatedAt: card.updatedAt
     };
@@ -4327,28 +5734,367 @@ function buildCardIndex(projectRoot, kind = "decisions", { modelScores = {}, wri
     "",
     "| \u7F16\u53F7 | \u7EFC\u5408\u5206 | \u661F\u7EA7 | \u72B6\u6001 | \u6807\u9898 | \u66F4\u65B0\u65F6\u95F4 |",
     "|---|---:|---:|---|---|---|",
-    ...ranked.map((r) => `| ${r.key} | ${r.score} | ${"\u2605".repeat(r.stars) || "-"} | ${r.isDeprecated ? "\u5DF2\u4F5C\u5E9F" : "\u751F\u6548"} | ${r.title.replace(/\|/g, "\\|")} | ${r.updatedAt} |`),
+    ...ranked.map((r) => `| ${r.key} | ${r.score} | ${"\u2605".repeat(r.stars) || "-"} | ${r.statusLabel.replace(/\|/g, "\\|")} | ${r.title.replace(/\|/g, "\\|")} | ${r.updatedAt} |`),
     ""
   ];
   const markdown = lines.join("\n");
   if (writeCache) {
     const dir = getCardDir(projectRoot, manifest, kind);
     ensureDir(dir);
-    writeFileAtomic(path11.join(dir, "_INDEX.md"), markdown);
+    writeFileAtomic(path13.join(dir, "_INDEX.md"), markdown);
   }
   return { ok: true, kind, count: ranked.length, items: ranked, markdown };
 }
 
 // packages/core/src/ledger.js
-import fs10 from "node:fs";
-import path12 from "node:path";
-import crypto3 from "node:crypto";
+import fs13 from "node:fs";
+import path15 from "node:path";
+import crypto4 from "node:crypto";
+
+// packages/core/src/v5-cooling.js
+import fs12 from "node:fs";
+import path14 from "node:path";
+var V5_WORK_METER_REL = "_v5-work-meter.json";
+var V5_POINTER_SECTION_HEADING = "## \u5DF2\u4E0B\u6C89\u6781\u7B80\u6307\u9488\uFF08\u53EF\u968F\u65F6\u6309\u6307\u7EB9/\u68C0\u7D22\u627E\u56DE\uFF09";
+var V5_COOLING_TIERS = Object.freeze({
+  0: { tier: 0, code: "L0", label: "\u6D3B\u8DC3\u5168\u6587" },
+  1: { tier: 1, code: "L1", label: "\u6298\u53E0\u7CBE\u7B80\u6458\u8981" },
+  2: { tier: 2, code: "L2", label: "\u5E95\u90E8\u6781\u7B80\u5355\u884C\u6307\u9488" },
+  3: { tier: 3, code: "L3", label: "\u7EAF\u5F52\u6863/\u5361\u7247\u6C60" }
+});
+var V5_DEFAULT_DONE_COOL_OUTPUT_TOKENS = 5e4;
+var V5_DEFAULT_IDLE_COOL_OUTPUT_TOKENS = 2e5;
+function v5CoolingTokensOf(text) {
+  const out = /* @__PURE__ */ new Set();
+  const s = String(text ?? "").toLowerCase();
+  for (const m of s.matchAll(/[a-z0-9_][a-z0-9_.$-]{1,}/g)) {
+    if (m[0].length >= 2) out.add(m[0]);
+  }
+  for (const seg of s.matchAll(/[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+/g)) {
+    const cs = [...seg[0]];
+    if (cs.length === 1) out.add(cs[0]);
+    for (let i = 0; i + 1 < cs.length; i++) out.add(cs[i] + cs[i + 1]);
+  }
+  return out;
+}
+function v5TaskRelevanceOf(blockText, taskContextText) {
+  const taskToks = v5CoolingTokensOf(taskContextText);
+  if (taskToks.size === 0) return 0;
+  const blkToks = v5CoolingTokensOf(blockText);
+  if (blkToks.size === 0) return 0;
+  let overlap = 0;
+  for (const t of taskToks) {
+    if (blkToks.has(t)) overlap++;
+  }
+  const denom = Math.min(taskToks.size, Math.max(6, blkToks.size));
+  return Math.min(1, overlap / Math.max(1, denom));
+}
+function readV5WorkMeter(memBase) {
+  const fallback = {
+    version: 5,
+    cumOutputTokens: 0,
+    updatedAt: formatLocalTime(/* @__PURE__ */ new Date()),
+    blocks: {}
+  };
+  if (typeof memBase !== "string" || memBase === "") return fallback;
+  const abs = path14.join(memBase, V5_WORK_METER_REL);
+  const failed = { ...fallback, ok: false, reason: "\u5DE5\u4F5C\u91CF\u8868\u65E0\u6CD5\u5B89\u5168\u8BFB\u53D6\uFF0C\u5DF2\u4FDD\u7559\u539F\u6587\u4EF6" };
+  if (!isUnderReal2(memBase, abs).ok) return failed;
+  try {
+    const j = JSON.parse(fs12.readFileSync(abs, "utf8"));
+    if (!Number.isSafeInteger(j?.cumOutputTokens) || j.cumOutputTokens < 0 || !j.blocks || typeof j.blocks !== "object" || Array.isArray(j.blocks) || Object.values(j.blocks).some((b) => !b || typeof b !== "object" || Array.isArray(b))) return failed;
+    return {
+      version: 5,
+      cumOutputTokens: Number.isFinite(j.cumOutputTokens) && j.cumOutputTokens >= 0 ? Math.floor(j.cumOutputTokens) : 0,
+      updatedAt: typeof j.updatedAt === "string" ? j.updatedAt : fallback.updatedAt,
+      blocks: j.blocks && typeof j.blocks === "object" ? j.blocks : {}
+    };
+  } catch (err) {
+    return err.code === "ENOENT" ? fallback : failed;
+  }
+}
+function writeV5WorkMeter(memBase, meter) {
+  if (typeof memBase !== "string" || memBase === "") return { ok: false };
+  try {
+    ensureDir(memBase);
+    const abs = path14.join(memBase, V5_WORK_METER_REL);
+    const next = {
+      version: 5,
+      cumOutputTokens: Math.max(0, Math.floor(Number(meter?.cumOutputTokens ?? 0))),
+      updatedAt: formatLocalTime(/* @__PURE__ */ new Date()),
+      blocks: meter?.blocks && typeof meter.blocks === "object" ? meter.blocks : {}
+    };
+    return writeFileAtomic2(abs, `${JSON.stringify(next, null, 2)}
+`);
+  } catch (e) {
+    return { ok: false, reason: String(e?.message ?? e) };
+  }
+}
+function recordV5WorkOutput(memBase, deltaOutputTokens, opts = {}) {
+  let delta = Number.isFinite(deltaOutputTokens) && deltaOutputTokens > 0 ? Math.floor(deltaOutputTokens) : 0;
+  if (!Number.isFinite(deltaOutputTokens) && Number.isFinite(opts.fallbackChars) && opts.fallbackChars > 0) {
+    delta = Math.ceil(opts.fallbackChars / 2);
+  }
+  if (delta <= 0) return readV5WorkMeter(memBase);
+  const meter = readV5WorkMeter(memBase);
+  if (meter.ok === false) return meter;
+  meter.cumOutputTokens += delta;
+  const saved = writeV5WorkMeter(memBase, meter);
+  return saved.ok ? meter : { ...readV5WorkMeter(memBase), ...saved };
+}
+function touchV5BlockUsage(memBase, blockTitles, reason = "hit") {
+  if (!Array.isArray(blockTitles) || blockTitles.length === 0) return void 0;
+  const meter = readV5WorkMeter(memBase);
+  if (meter.ok === false) return meter;
+  const now = formatLocalTime(/* @__PURE__ */ new Date());
+  for (const rawTitle of blockTitles) {
+    const key = v5NormalizeBlockKey(rawTitle);
+    if (key === "") continue;
+    const prev = Object.hasOwn(meter.blocks, key) ? meter.blocks[key] : {
+      firstSeenAt: now,
+      lastTouchOutputTokens: meter.cumOutputTokens,
+      readHits: 0,
+      refHits: 0,
+      editHits: 0,
+      tier: 0
+    };
+    prev.lastTouchOutputTokens = meter.cumOutputTokens;
+    prev.lastTouchedAt = now;
+    if (reason === "edit") prev.editHits = (prev.editHits ?? 0) + 1;
+    else if (reason === "ref") prev.refHits = (prev.refHits ?? 0) + 1;
+    else prev.readHits = (prev.readHits ?? 0) + 1;
+    Object.defineProperty(meter.blocks, key, { value: prev, enumerable: true, configurable: true, writable: true });
+  }
+  const saved = writeV5WorkMeter(memBase, meter);
+  return saved.ok ? meter : { ...readV5WorkMeter(memBase), ...saved };
+}
+function v5NormalizeBlockKey(heading) {
+  return String(heading ?? "").replace(/^#+\s*/, "").replace(/[★☆⚠️⛔✅⬜🔴]/gu, "").replace(/\s+/g, " ").trim().slice(0, 80);
+}
+function extractV5ActiveBlocks(activeText) {
+  const lines = String(activeText ?? "").split(/\r?\n/);
+  const blocks = [];
+  let fence = null;
+  let current = null;
+  let seq = 0;
+  const flush = (endIdx) => {
+    if (!current) return;
+    const sliceLines = lines.slice(current.startIdx, endIdx);
+    const text = sliceLines.join("\n").replace(/\n+$/, "");
+    const heading = current.heading;
+    const key = v5NormalizeBlockKey(heading);
+    const isChangeRegister = /^##\s+变更登记（插件自动维护）/.test(heading);
+    const isPointerSection = heading.replace(/^##\s+/, "## ") === V5_POINTER_SECTION_HEADING;
+    const isPinned = /<!--\s*v5:pinned\s*-->/i.test(text) || /总纲|硬规矩|红线|根本原则|发布前\*\*必做\*\*/.test(heading);
+    const isDone = /<!--\s*v5:done\s*-->/i.test(text) || /(?:已完成|已交付|已归档|已作废|\[done\])/i.test(heading);
+    const isFoldedSummary = /<!--\s*v5:tier=1\s*-->/.test(text);
+    blocks.push({
+      id: `B${++seq}`,
+      heading,
+      key,
+      startIdx: current.startIdx,
+      endIdx,
+      lines: sliceLines.length,
+      text,
+      isChangeRegister,
+      isPointerSection,
+      isPinned,
+      isDone,
+      isFoldedSummary
+    });
+    current = null;
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (fence) {
+      if (fence.test(l)) fence = null;
+      continue;
+    }
+    const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(l);
+    if (open && !(open[1][0] === "`" && open[2].includes("`"))) {
+      fence = new RegExp(`^ {0,3}${open[1][0]}{${open[1].length},}\\s*$`);
+      continue;
+    }
+    if (/^ {0,3}##\s+/.test(l)) {
+      flush(i);
+      current = { startIdx: i, heading: l.trim() };
+    }
+  }
+  flush(lines.length);
+  return blocks;
+}
+function evaluateV5CoolingCandidates(activeText, meter, opts = {}) {
+  const blocks = extractV5ActiveBlocks(activeText);
+  const doneThreshold = Number.isFinite(opts.doneThreshold) && opts.doneThreshold > 0 ? opts.doneThreshold : V5_DEFAULT_DONE_COOL_OUTPUT_TOKENS;
+  const idleThreshold = Number.isFinite(opts.idleThreshold) && opts.idleThreshold > 0 ? opts.idleThreshold : V5_DEFAULT_IDLE_COOL_OUTPUT_TOKENS;
+  const taskContext = typeof opts.taskContext === "string" ? opts.taskContext : "";
+  const cum = Math.max(0, Number(meter?.cumOutputTokens ?? 0));
+  const candidates = [];
+  const protectedBlocks = [];
+  for (const b of blocks) {
+    if (b.isChangeRegister || b.isPointerSection) continue;
+    if (b.isPinned) {
+      protectedBlocks.push({ id: b.id, key: b.key, reason: "pinned \u94C1\u5F8B\u6C38\u4E0D\u4E0B\u6C89" });
+      continue;
+    }
+    const rec = meter?.blocks?.[b.key];
+    const lastTouch = Number.isFinite(rec?.lastTouchOutputTokens) ? rec.lastTouchOutputTokens : 0;
+    const idleDelta = Math.max(0, cum - lastTouch);
+    const relevance = v5TaskRelevanceOf(b.text, taskContext);
+    const currentTier = b.isFoldedSummary ? 1 : Number.isFinite(rec?.tier) ? rec.tier : 0;
+    if (relevance >= 0.25) {
+      protectedBlocks.push({
+        id: b.id,
+        key: b.key,
+        relevance: Number(relevance.toFixed(2)),
+        reason: "\u4E0E\u5F53\u524D\u4EFB\u52A1\u9AD8\u76F8\u5173\uFF08\u9632\u8BEF\u6C89\u4FDD\u62A4\uFF09",
+        suggestPromote: currentTier > 0
+      });
+      continue;
+    }
+    const usageBonus = Math.min(2.5, 1 + ((rec?.readHits ?? 0) + (rec?.refHits ?? 0)) * 0.25);
+    const relBonus = 1 + relevance * 2;
+    const effDoneThreshold = Math.round(doneThreshold * usageBonus * relBonus);
+    const effIdleThreshold = Math.round(idleThreshold * usageBonus * relBonus);
+    if (b.isDone && idleDelta >= effDoneThreshold) {
+      const nextTier = currentTier === 0 ? 2 : Math.min(3, currentTier + 1);
+      candidates.push({
+        id: b.id,
+        heading: b.heading,
+        key: b.key,
+        lines: b.lines,
+        currentTier,
+        suggestedTier: nextTier,
+        suggestedLabel: V5_COOLING_TIERS[nextTier].label,
+        idleOutputTokens: idleDelta,
+        relevance: Number(relevance.toFixed(2)),
+        reason: `\u5DF2\u6807\u5B8C\u6210\u4E14\u7D2F\u8BA1\u63A8\u8FDB ${idleDelta} \u51C0\u4EA7\u51FA token \u672A\u518D\u89E6\u53CA`
+      });
+    } else if (!b.isDone && idleDelta >= effIdleThreshold) {
+      const nextTier = Math.min(2, currentTier + 1);
+      candidates.push({
+        id: b.id,
+        heading: b.heading,
+        key: b.key,
+        lines: b.lines,
+        currentTier,
+        suggestedTier: nextTier,
+        suggestedLabel: V5_COOLING_TIERS[nextTier].label,
+        idleOutputTokens: idleDelta,
+        relevance: Number(relevance.toFixed(2)),
+        reason: `\u8FDE\u7EED\u63A8\u8FDB ${idleDelta} \u51C0\u4EA7\u51FA token \u672A\u88AB\u5F15\u7528/\u9605\u8BFB\u4E14\u4E0E\u5F53\u524D\u4EFB\u52A1\u4F4E\u76F8\u5173\uFF08\u5EFA\u8BAE\u5148\u6E10\u8FDB\u964D\u7EA7\u81F3 ${V5_COOLING_TIERS[nextTier].code}\uFF09`
+      });
+    }
+  }
+  return {
+    cumOutputTokens: cum,
+    totalBlocks: blocks.filter((b) => !b.isChangeRegister && !b.isPointerSection).length,
+    candidates,
+    protectedBlocks
+  };
+}
+function buildV5BlockArchivePlan(activeText, selectors, opts = {}) {
+  if (!Array.isArray(selectors) || selectors.length === 0) {
+    return { ok: false, reason: "blocks \u4E0D\u80FD\u4E3A\u7A7A \u2014\u2014 \u8BF7\u4F20\u533A\u5757 ID\uFF08\u5982 B2\uFF09\u6216\u4E8C\u7EA7\u6807\u9898\u7247\u6BB5\u3002" };
+  }
+  const blocks = extractV5ActiveBlocks(activeText);
+  const selected = [];
+  const notFound = [];
+  const usedIds = /* @__PURE__ */ new Set();
+  const available = blocks.filter((b) => !b.isChangeRegister && !b.isPointerSection);
+  if (opts.tier !== void 0 && ![1, 2, 3].includes(opts.tier)) return { ok: false, reason: "tier \u5FC5\u987B\u4E3A 1\u30012 \u6216 3\u3002" };
+  if ([opts.pointer, opts.summary].some((s) => s !== void 0 && (typeof s !== "string" || /[\r\n]|## 变更登记（插件自动维护）/.test(s)))) {
+    return { ok: false, reason: "pointer \u548C summary \u5FC5\u987B\u4E3A\u5355\u884C\uFF0C\u4E0D\u80FD\u542B\u53D8\u66F4\u767B\u8BB0\u6807\u9898\u3002" };
+  }
+  for (const rawSel of selectors) {
+    const sel = typeof rawSel === "string" ? rawSel.trim() : "";
+    if (!sel || /^#+$/.test(sel)) return { ok: false, reason: "\u533A\u5757\u9009\u62E9\u5668\u65E0\u6548\u3002" };
+    const byId = /^B\d+$/i.test(sel);
+    let hits = available.filter((b) => byId ? b.id === sel.toUpperCase() : b.heading === sel || b.heading.replace(/^##\s+/, "") === sel);
+    if (!byId && !hits.length) {
+      const key = v5NormalizeBlockKey(sel);
+      hits = available.filter((b) => b.heading.includes(sel) || key && key.length < 80 && b.key === key);
+    }
+    if (hits.length > 1) return { ok: false, reason: `\u6807\u9898\u300C${sel}\u300D\u5339\u914D\u591A\u4E2A\u533A\u5757\uFF0C\u8BF7\u4F7F\u7528 ID\uFF1A${hits.map((b) => b.id).join("\u3001")}` };
+    const [hit] = hits;
+    if (!hit) {
+      notFound.push(sel);
+      continue;
+    }
+    if (hit.isPinned && opts.force !== true) {
+      return {
+        ok: false,
+        reason: `\u533A\u5757 ${hit.id}\uFF08${hit.heading}\uFF09\u5C5E\u4E8E\u5E38\u9A7B\u94C1\u5F8B\uFF0C\u9ED8\u8BA4\u7981\u6B62\u4E0B\u6C89\uFF1B\u82E5\u786E\u9700\u5F52\u6863\u8BF7\u4F20 force: true\u3002`
+      };
+    }
+    if (!usedIds.has(hit.id)) {
+      usedIds.add(hit.id);
+      selected.push(hit);
+    }
+  }
+  if (notFound.length > 0 || selected.length === 0) {
+    return {
+      ok: false,
+      notFound,
+      reason: `\u672A\u5339\u914D\u5168\u90E8\u6D3B\u8DC3\u53F0\u8D26\u533A\u5757\uFF08\u672A\u627E\u5230\uFF1A${notFound.join(" \xB7 ")}\uFF09\u3002\u53EF\u7528\u533A\u5757\uFF1A${available.map((b) => `${b.id}:${b.key}`).join(" | ")}`
+    };
+  }
+  const tier = opts.tier === 1 || opts.tier === 2 || opts.tier === 3 ? opts.tier : 2;
+  const archiveRelHint = typeof opts.archiveRelHint === "string" ? opts.archiveRelHint : "_ledger-archive/";
+  const userPointer = typeof opts.pointer === "string" ? opts.pointer.trim() : "";
+  const userSummary = typeof opts.summary === "string" ? opts.summary.trim() : "";
+  selected.sort((a, b) => a.startIdx - b.startIdx);
+  const entriesSlice = selected.map((b) => b.text).join("\n\n");
+  const lines = String(activeText ?? "").split(/\r?\n/);
+  const removeRanges = selected.map((b) => ({
+    start: b.startIdx,
+    end: b.endIdx,
+    block: b
+  }));
+  const pointerLinesToAdd = [];
+  const outLines = [];
+  let cursor = 0;
+  for (const r of removeRanges) {
+    for (let i = cursor; i < r.start; i++) outLines.push(lines[i]);
+    if (tier === 1) {
+      const oneLine = userSummary || r.block.text.split(/\r?\n/).slice(1).map((l) => l.trim()).find((l) => l !== "" && !l.startsWith("#")) || "\u5DF2\u7CBE\u7B80\uFF0C\u5168\u6587\u89C1\u5F52\u6863";
+      outLines.push(`${r.block.heading}`);
+      outLines.push(`<!-- v5:tier=1 -->`);
+      outLines.push(`> **[L1 \u6298\u53E0\u6458\u8981]** ${oneLine.slice(0, 120)}\uFF08\u539F\u6587\u5DF2\u5F52\u6863\u81F3 \`${archiveRelHint}\`\uFF0C\u968F\u65F6\u53EF\u627E\u56DE\uFF09`);
+      outLines.push("");
+    } else if (tier === 2) {
+      const ptrText = userPointer || `- **${r.block.key}**\uFF08${formatLocalTime(/* @__PURE__ */ new Date()).slice(0, 10)} \u4E0B\u6C89\u81F3 L2 \xB7 \u539F\u6587\u5728 \`${archiveRelHint}\`\uFF09`;
+      pointerLinesToAdd.push(ptrText.startsWith("-") ? ptrText : `- ${ptrText}`);
+    }
+    cursor = r.end;
+  }
+  for (let i = cursor; i < lines.length; i++) outLines.push(lines[i]);
+  if (pointerLinesToAdd.length > 0) {
+    const remaining = extractV5ActiveBlocks(outLines.join("\n"));
+    const ptr = remaining.find((b) => b.isPointerSection);
+    let pos = ptr?.endIdx ?? remaining.find((b) => b.isChangeRegister)?.startIdx ?? outLines.length;
+    while (pos > 0 && outLines[pos - 1] === "") pos--;
+    const header = ptr ? [] : [...pos ? [""] : [], V5_POINTER_SECTION_HEADING];
+    outLines.splice(pos, 0, ...header, ...pointerLinesToAdd, "");
+  }
+  return {
+    ok: true,
+    tier,
+    tierLabel: V5_COOLING_TIERS[tier].label,
+    selected: selected.map((b) => ({ id: b.id, key: b.key, lines: b.lines, startLine: b.startIdx + 1, endLine: b.startIdx + b.text.split("\n").length })),
+    notFound,
+    entries: entriesSlice,
+    newActive: outLines.join("\n").replace(/\n*$/, "\n")
+  };
+}
+
+// packages/core/src/ledger.js
 var PRESERVE_HEADING = "## \u5176\u4ED6\u4F1A\u8BDD\u7684\u8FDB\u5C55\uFF08\u81EA\u52A8\u4FDD\u7559\uFF0C\u672A\u5408\u5E76\uFF09";
 function principleStatePath() {
-  return path12.join(getPluginDataDir(), "principles-auth.json");
+  return path15.join(getPluginDataDir(), "principles-auth.json");
 }
 function triageStatePath() {
-  return path12.join(getPluginDataDir(), "triage-state.json");
+  return path15.join(getPluginDataDir(), "triage-state.json");
 }
 function assertRoleSafe(memoryRoot, manifest, role, absPath, { writing = false } = {}) {
   const check = refuseMemoryRoleCollision(memoryRoot, manifest, role, absPath, { writing });
@@ -4381,7 +6127,7 @@ function readCoreDocument(projectRoot, target = "active") {
   let relocated = false;
   let actualRelPath = null;
   let warning = null;
-  if (!fs10.existsSync(filePath)) {
+  if (!fs13.existsSync(filePath)) {
     const hit = locateRelocatedMemoryFile(paths.memoryRoot, manifest.projectId, canonicalKind, canonicalKey);
     if (hit) {
       filePath = hit.absPath;
@@ -4409,13 +6155,10 @@ function readCoreDocument(projectRoot, target = "active") {
 }
 function splitChangeRegister(text) {
   const src = String(text ?? "");
-  const headerRe = /^##\s*(?:[一二三四五六七八九十]+、)?\s*变更登记(?:\s*[（(].*[）)])?\s*$/m;
-  const match = src.match(headerRe);
-  if (!match) return { body: src, register: "" };
-  return {
-    body: src.slice(0, match.index),
-    register: src.slice(match.index)
-  };
+  const block = extractV5ActiveBlocks(src).find((b) => /^##[ \t]+(?:[一二三四五六七八九十]+、)?[ \t]*变更登记(?:[ \t]*[（(].*[）)])?$/.test(b.heading));
+  if (!block) return { body: src, register: "" };
+  const offset = src.split("\n", block.startIdx).reduce((n, line) => n + line.length + 1, 0);
+  return { body: src.slice(0, offset), register: src.slice(offset) };
 }
 function extractEntryLines(text) {
   const { body } = splitChangeRegister(text);
@@ -4500,16 +6243,15 @@ function archiveSegmentOf(priorText, entriesText) {
   };
 }
 function updateChangeRegister(cleanText, entryLine, maxEntries = 12) {
-  const headerRe = /^##\s*(?:[一二三四五六七八九十]+、)?\s*变更登记\s*$/m;
-  const match = cleanText.match(headerRe);
-  if (!match) {
+  const { body, register } = splitChangeRegister(cleanText);
+  if (!register) {
     return `${cleanText.trimEnd()}
 
 ## \u53D8\u66F4\u767B\u8BB0
 - ${entryLine}
 `;
   }
-  const idx = match.index + match[0].length;
+  const idx = body.length + register.split(/\r?\n/, 1)[0].length;
   const before = cleanText.slice(0, idx);
   const after = cleanText.slice(idx);
   const nextHeading = after.search(/\n##\s+/);
@@ -4522,7 +6264,10 @@ function updateChangeRegister(cleanText, entryLine, maxEntries = 12) {
 ${trimmed.join("\n")}
 ${tail}`;
 }
-function writeActiveLedger(projectRoot, {
+function writeActiveLedger(projectRoot, options) {
+  return withProjectWriter(projectRoot, () => writeActiveLocked(projectRoot, options));
+}
+function writeActiveLocked(projectRoot, {
   mode = "append",
   content = "",
   summary = "\u66F4\u65B0\u53F0\u8D26",
@@ -4600,7 +6345,8 @@ ${register.trimStart()}` : ""}`;
       preservedEntriesCount
     };
   }
-  backupBeforeWrite(paths.memoryRoot, paths.activePath, "active");
+  const backup = backupBeforeWrite(paths.memoryRoot, paths.activePath, "active");
+  if (!backup.ok) return { ok: false, error: backup.error };
   writeFileAtomic(paths.activePath, finalRaw);
   manifest.revision = nextRev;
   manifest.lastWriterConversationId = conversationId;
@@ -4648,7 +6394,10 @@ function editActiveLedgerSection(projectRoot, { sectionKey, newSectionText, ifMa
     preview
   });
 }
-function appendJournalEntry(projectRoot, { content, conversationId = "unknown" }) {
+function appendJournalEntry(projectRoot, options) {
+  return withProjectWriter(projectRoot, () => appendJournalLocked(projectRoot, options));
+}
+function appendJournalLocked(projectRoot, { content, conversationId = "unknown" }) {
   const manifest = readManifest(projectRoot);
   if (!manifest) throw new Error("\u9879\u76EE\u5C1A\u672A\u521D\u59CB\u5316\u53F0\u8D26\u3002");
   const paths = resolveProjectPaths(projectRoot, manifest);
@@ -4671,19 +6420,25 @@ function appendJournalEntry(projectRoot, { content, conversationId = "unknown" }
   writeFileAtomic(paths.journalPath, finalRaw);
   return { ok: true, etag: computeEtag(finalRaw), lines: countLines(nextClean) };
 }
-function archiveActiveEntries(projectRoot, {
+function archiveActiveEntries(projectRoot, options) {
+  return withProjectWriter(projectRoot, () => archiveActiveLocked(projectRoot, options));
+}
+function archiveActiveLocked(projectRoot, {
   entriesText,
   remainingActiveText = null,
   reason = "\u5E38\u89C4\u5F52\u6863",
   conversationId = "unknown",
-  verifySource = false
+  verifySource = false,
+  ifMatch = null
 } = {}) {
   const manifest = readManifest(projectRoot);
   if (!manifest) throw new Error("\u9879\u76EE\u5C1A\u672A\u521D\u59CB\u5316\u53F0\u8D26\u3002");
   const paths = resolveProjectPaths(projectRoot, manifest);
   assertRoleSafe(paths.memoryRoot, manifest, "active", paths.activePath, { writing: false });
   const settings = resolveEffectiveSettings(manifest);
-  const priorActiveClean = stripFingerprints(readTextSafe(paths.activePath) || "");
+  const priorRaw = readTextSafe(paths.activePath) || "";
+  if (ifMatch && computeEtag(priorRaw) !== ifMatch) return { ok: false, conflict: true, error: "\u53F0\u8D26\u5185\u5BB9\u5DF2\u53D8\u66F4\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8\u3002" };
+  const priorActiveClean = stripFingerprints(priorRaw);
   if (!String(entriesText ?? "").trim()) {
     return { ok: false, error: "\u62D2\u7EDD\u5F52\u6863\u7A7A\u5185\u5BB9\uFF08entriesText \u4E0D\u80FD\u4E3A\u7A7A\u767D\uFF09\u3002" };
   }
@@ -4692,11 +6447,14 @@ function archiveActiveEntries(projectRoot, {
     return { ok: false, error: segCheck.why };
   }
   const subdir = getArchiveSubdir(/* @__PURE__ */ new Date(), manifest.archiveWeekMode || "month");
-  const targetDir = path12.join(paths.archiveDir, subdir);
+  const targetDir = path15.join(paths.archiveDir, subdir);
+  if (!isUnderReal(paths.archiveDir, targetDir)) throw Error("\u5F52\u6863\u5B50\u76EE\u5F55\u8D8A\u754C");
   ensureDir(targetDir);
   const now = formatLocalTime(/* @__PURE__ */ new Date(), true);
   const fileName = `${now.slice(0, 10)}-archive.md`;
-  const archiveFile = path12.join(targetDir, fileName);
+  const archiveFile = path15.join(targetDir, fileName);
+  if (!isUnderReal(paths.archiveDir, archiveFile)) throw Error("\u5F52\u6863\u6587\u4EF6\u8D8A\u754C");
+  assertRoleSafe(paths.memoryRoot, manifest, "archive", archiveFile, { writing: true });
   const prevArchive = stripFingerprints(readTextSafe(archiveFile) || `# \u53F0\u8D26\u5F52\u6863 \xB7 ${subdir}
 `).trimEnd();
   const block = `
@@ -4717,8 +6475,10 @@ ${String(entriesText || "").trim()}
       mode: "replace",
       content: remainingActiveText,
       summary: `\u5F52\u6863\u81F3 ${archiveKey}\uFF1A${reason}`,
-      conversationId
+      conversationId,
+      ifMatch: computeEtag(priorRaw)
     });
+    if (!activeResult.ok) return { ...activeResult, archiveWritten: true, archiveKey };
   }
   appendActivityLog(projectRoot, "L0", {
     conversationId,
@@ -4729,7 +6489,7 @@ ${String(entriesText || "").trim()}
   });
   return {
     ok: true,
-    archivePath: path12.relative(projectRoot, archiveFile).replace(/\\/g, "/"),
+    archivePath: path15.relative(projectRoot, archiveFile).replace(/\\/g, "/"),
     verifiedSegment: segCheck.ok,
     segmentRange: segCheck.ok ? { startLine: segCheck.startLine, endLine: segCheck.endLine } : null,
     rewrittenLineCount: rewrittenLines.length,
@@ -4741,10 +6501,10 @@ function writeProblemNote(projectRoot, { title, symptom, rootCause, conclusion, 
   const now = formatLocalTime(/* @__PURE__ */ new Date(), true);
   const safeTitle = String(title || "\u95EE\u9898\u8BB0\u5F55").replace(/[\\/:*?"<>|]/g, "-").slice(0, 40);
   const manifest = readManifest(projectRoot);
-  const baseDir = manifest ? path12.join(resolveProjectPaths(projectRoot, manifest).memoryRoot, "_notes") : path12.join(projectRoot, "_ledger-notes");
+  const baseDir = manifest ? path15.join(resolveProjectPaths(projectRoot, manifest).memoryRoot, "_notes") : path15.join(projectRoot, "_ledger-notes");
   ensureDir(baseDir);
   const fileName = `${now.slice(0, 10)}-${now.slice(11, 16).replace(":", "")}-${safeTitle}.md`;
-  const filePath = path12.join(baseDir, fileName);
+  const filePath = path15.join(baseDir, fileName);
   const md = [
     `# \u95EE\u9898\u8BB0\u5F55 \xB7 ${title || "\u672A\u547D\u540D\u95EE\u9898"}`,
     `- **\u65F6\u95F4**\uFF1A${now}`,
@@ -4763,7 +6523,7 @@ function writeProblemNote(projectRoot, { title, symptom, rootCause, conclusion, 
     ""
   ].join("\n");
   writeFileAtomic(filePath, md);
-  return { ok: true, filePath: path12.relative(projectRoot, filePath).replace(/\\/g, "/"), absPath: filePath };
+  return { ok: true, filePath: path15.relative(projectRoot, filePath).replace(/\\/g, "/"), absPath: filePath };
 }
 function writeHandoff(projectRoot, { title = "\u4F1A\u8BDD\u4EA4\u63A5\u5355", summary, completed = [], pending = [], risks = [], nextSteps = [], conversationId = "unknown" }) {
   const manifest = readManifest(projectRoot);
@@ -4774,7 +6534,7 @@ function writeHandoff(projectRoot, { title = "\u4F1A\u8BDD\u4EA4\u63A5\u5355", s
   const now = formatLocalTime(/* @__PURE__ */ new Date(), true);
   const safeTitle = String(title).replace(/[\\/:*?"<>|]/g, "-").slice(0, 40);
   const fileName = `${now.slice(0, 10)}-${now.slice(11, 16).replace(":", "")}-${safeTitle}.md`;
-  const filePath = path12.join(paths.handoffDir, fileName);
+  const filePath = path15.join(paths.handoffDir, fileName);
   const fmtList = (arr) => Array.isArray(arr) && arr.length > 0 ? arr.map((x) => `- ${x}`).join("\n") : "- \uFF08\u65E0\uFF09";
   const md = [
     `# ${title}`,
@@ -4804,7 +6564,7 @@ function writeHandoff(projectRoot, { title = "\u4F1A\u8BDD\u4EA4\u63A5\u5355", s
   return {
     ok: true,
     fileName,
-    relPath: path12.relative(projectRoot, filePath).replace(/\\/g, "/"),
+    relPath: path15.relative(projectRoot, filePath).replace(/\\/g, "/"),
     absPath: filePath
   };
 }
@@ -4812,14 +6572,14 @@ function getLatestHandoff(projectRoot) {
   const manifest = readManifest(projectRoot);
   if (!manifest) return null;
   const paths = resolveProjectPaths(projectRoot, manifest);
-  if (!fs10.existsSync(paths.handoffDir)) return null;
-  const files = fs10.readdirSync(paths.handoffDir).filter((f) => f.endsWith(".md")).sort().reverse();
+  if (!fs13.existsSync(paths.handoffDir)) return null;
+  const files = fs13.readdirSync(paths.handoffDir).filter((f) => f.endsWith(".md")).sort().reverse();
   if (files.length === 0) return null;
   const fileName = files[0];
-  const absPath = path12.join(paths.handoffDir, fileName);
+  const absPath = path15.join(paths.handoffDir, fileName);
   return {
     fileName,
-    relPath: path12.relative(projectRoot, absPath).replace(/\\/g, "/"),
+    relPath: path15.relative(projectRoot, absPath).replace(/\\/g, "/"),
     absPath,
     preview: stripFingerprints(readTextSafe(absPath) || "").slice(0, 400)
   };
@@ -4861,11 +6621,11 @@ function archiveRemovedKeepsToStash(projectRoot, manifest, paths, settings, conv
   }
   try {
     const subdir = getArchiveSubdir(/* @__PURE__ */ new Date(), manifest.archiveWeekMode || "month");
-    const targetDir = path12.join(paths.stashDir, subdir);
+    const targetDir = path15.join(paths.stashDir, subdir);
     ensureDir(targetDir);
     const now = formatLocalTime(/* @__PURE__ */ new Date(), true);
     const fileName = `${now.slice(0, 10)}-expired-keep-stash.md`;
-    const filePath = path12.join(targetDir, fileName);
+    const filePath = path15.join(targetDir, fileName);
     const prev = stripFingerprints(readTextSafe(filePath) || `# \u9000\u573A/\u8870\u51CF\u5206\u6D41\u7559\u5B58\uFF08\u53EF\u968F\u65F6\u6062\u590D\uFF09
 `).trimEnd();
     const block = [
@@ -4885,7 +6645,7 @@ function archiveRemovedKeepsToStash(projectRoot, manifest, paths, settings, conv
       action: "triage_keep_archived",
       summary: `${reasonLabel}\uFF1A\u5C06 ${removedItems.length} \u6761 keep \u5F52\u6863\u81F3 _stash/${subdir}/${fileName}\uFF08\u53EF\u5B8C\u6574\u6062\u590D\uFF09`
     });
-    return path12.relative(projectRoot, filePath).replace(/\\/g, "/");
+    return path15.relative(projectRoot, filePath).replace(/\\/g, "/");
   } catch {
     return null;
   }
@@ -4956,11 +6716,11 @@ function executeTriage(projectRoot, { keep = [], longKeep = [], done = [], stash
   const stashedFiles = [];
   if (stashArr.length > 0) {
     const subdir = getArchiveSubdir(/* @__PURE__ */ new Date(), manifest.archiveWeekMode || "month");
-    const targetDir = path12.join(paths.stashDir, subdir);
+    const targetDir = path15.join(paths.stashDir, subdir);
     ensureDir(targetDir);
     const now = formatLocalTime(/* @__PURE__ */ new Date(), true);
     const fileName = `${now.slice(0, 10)}-${now.slice(11, 19).replace(/:/g, "")}-stash.md`;
-    const filePath = path12.join(targetDir, fileName);
+    const filePath = path15.join(targetDir, fileName);
     const lines = [
       `# \u5206\u6D41\u6C89\u6DC0\uFF08stash\uFF09 \xB7 ${now}`,
       `- **\u4F1A\u8BDD**\uFF1A${conversationId}`,
@@ -4976,7 +6736,7 @@ ${item.content || JSON.stringify(item)}
     const md = lines.join("\n");
     const finalRaw = settings.autoStampFingerprint && manifest.projectId ? stampFingerprint(md, { kind: "stash", project: manifest.projectId, key: `${subdir}/${fileName}`, brand: fingerprintBrandOf(manifest) }) : md;
     writeFileAtomic(filePath, finalRaw);
-    stashedFiles.push(path12.relative(projectRoot, filePath).replace(/\\/g, "/"));
+    stashedFiles.push(path15.relative(projectRoot, filePath).replace(/\\/g, "/"));
   }
   const state = readJsonSafe(triageStatePath(), {});
   const prevRaw = Array.isArray(state[conversationId]?.keep) ? state[conversationId].keep : [];
@@ -5099,7 +6859,7 @@ function proposePrinciple(projectRoot, { title, content, rationale = "", convers
   }
   return withFileLock("principles-state", () => {
     const state = loadPrincipleState();
-    const id = `P-${Date.now().toString(36)}-${crypto3.randomBytes(2).toString("hex")}`;
+    const id = `P-${Date.now().toString(36)}-${crypto4.randomBytes(2).toString("hex")}`;
     const proposal = {
       id,
       projectRoot,
@@ -5218,8 +6978,8 @@ function writePrinciplesWithAuth(projectRoot, { content, conversationId = "unkno
 }
 
 // packages/core/src/extensions.js
-import fs11 from "node:fs";
-import path13 from "node:path";
+import fs14 from "node:fs";
+import path16 from "node:path";
 var EXTENSION_MODES = /* @__PURE__ */ new Set([
   "decisions",
   "active",
@@ -5232,7 +6992,7 @@ var CARD_MODES = /* @__PURE__ */ new Set(["decisions", "goals", "lessons"]);
 var SAFE_EXT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,48}$/i;
 function registryPath(projectRoot, manifest) {
   const paths = resolveProjectPaths(projectRoot, manifest);
-  return path13.join(paths.extensionsDir, "registry.json");
+  return path16.join(paths.extensionsDir, "registry.json");
 }
 function singleFileNameOf(mode) {
   if (mode === "active") return "LEDGER.md";
@@ -5303,17 +7063,17 @@ function registerExtension(projectRoot, { id, name, mode = "plain", description 
   if (list.length >= settings.extensionMaxCount) {
     throw new Error(`\u5DF2\u8FBE\u5230\u5355\u9879\u76EE\u6269\u5C55\u8BB0\u5FC6\u6570\u91CF\u4E0A\u9650\uFF08${settings.extensionMaxCount}\uFF09\u3002`);
   }
-  const extDir = path13.join(paths.extensionsDir, cleanId);
+  const extDir = path16.join(paths.extensionsDir, cleanId);
   if (!isUnderReal(paths.extensionsDir, extDir)) throw new Error("\u5B89\u5168\u62D2\u7EDD\uFF1A\u6269\u5C55\u8DEF\u5F84\u8D8A\u754C\u3002");
   ensureDir(extDir);
   const now = formatLocalTime(/* @__PURE__ */ new Date(), false);
   const isCard = CARD_MODES.has(mode);
   if (isCard) {
-    ensureDir(path13.join(extDir, "cards"));
+    ensureDir(path16.join(extDir, "cards"));
   } else {
     const fn = singleFileNameOf(mode);
-    const fp = path13.join(extDir, fn);
-    if (!fs11.existsSync(fp)) {
+    const fp = path16.join(extDir, fn);
+    if (!fs14.existsSync(fp)) {
       const initContent = `# ${name || cleanId}\uFF08\u6269\u5C55\u8BB0\u5FC6 \xB7 ${mode}\uFF09
 
 ${description ? `> ${description}
@@ -5344,11 +7104,11 @@ function readExtension(projectRoot, { id, key = null }) {
   const ext = list.find((x) => x.id === id);
   if (!ext) throw new Error(`\u672A\u627E\u5230\u6269\u5C55\u8BB0\u5FC6: ${id}`);
   const paths = resolveProjectPaths(projectRoot, manifest);
-  const extDir = path13.join(paths.extensionsDir, ext.id);
+  const extDir = path16.join(paths.extensionsDir, ext.id);
   if (ext.isCard) {
-    const cardsDir = path13.join(extDir, "cards");
+    const cardsDir = path16.join(extDir, "cards");
     if (!key) {
-      const files = fs11.existsSync(cardsDir) ? fs11.readdirSync(cardsDir).filter((f) => f.endsWith(".md") && f.toUpperCase() !== "INDEX.MD").sort() : [];
+      const files = fs14.existsSync(cardsDir) ? fs14.readdirSync(cardsDir).filter((f) => f.endsWith(".md") && f.toUpperCase() !== "INDEX.MD").sort() : [];
       return {
         ok: true,
         extension: ext,
@@ -5356,7 +7116,7 @@ function readExtension(projectRoot, { id, key = null }) {
       };
     }
     if (!isSafeCardKey(key)) throw new Error(`\u975E\u6CD5\u5361\u7247\u7F16\u53F7: ${key}`);
-    const filePath2 = path13.join(cardsDir, `${key}.md`);
+    const filePath2 = path16.join(cardsDir, `${key}.md`);
     if (!isUnderReal(cardsDir, filePath2)) throw new Error("\u5B89\u5168\u62D2\u7EDD\uFF1A\u5361\u7247\u8DEF\u5F84\u8D8A\u754C\u3002");
     const raw2 = readTextSafe(filePath2);
     if (raw2 === null) return { ok: false, error: `\u672A\u627E\u5230\u5361\u7247 ${key}` };
@@ -5369,7 +7129,7 @@ function readExtension(projectRoot, { id, key = null }) {
     };
   }
   const fn = singleFileNameOf(ext.mode);
-  const filePath = path13.join(extDir, fn);
+  const filePath = path16.join(extDir, fn);
   const raw = readTextSafe(filePath) || "";
   return {
     ok: true,
@@ -5387,13 +7147,13 @@ function writeExtension(projectRoot, { id, key = null, content = "", mode = "app
   const ext = list.find((x) => x.id === id);
   if (!ext) throw new Error(`\u672A\u627E\u5230\u6269\u5C55\u8BB0\u5FC6: ${id}`);
   const paths = resolveProjectPaths(projectRoot, manifest);
-  const extDir = path13.join(paths.extensionsDir, ext.id);
+  const extDir = path16.join(paths.extensionsDir, ext.id);
   const now = formatLocalTime(/* @__PURE__ */ new Date(), false);
   if (ext.isCard) {
     if (!key || !isSafeCardKey(key)) throw new Error(`\u5361\u7247\u578B\u6269\u5C55\u8BB0\u5FC6\u5FC5\u987B\u63D0\u4F9B\u5408\u6CD5 key: ${key}`);
-    const cardsDir = path13.join(extDir, "cards");
+    const cardsDir = path16.join(extDir, "cards");
     ensureDir(cardsDir);
-    const filePath2 = path13.join(cardsDir, `${key}.md`);
+    const filePath2 = path16.join(cardsDir, `${key}.md`);
     if (!isUnderReal(cardsDir, filePath2)) throw new Error("\u5B89\u5168\u62D2\u7EDD\uFF1A\u8DEF\u5F84\u8D8A\u754C\u3002");
     const clean = String(content).trim() + "\n";
     const fpKey2 = `extensions/${ext.id}/cards/${key}.md`;
@@ -5404,7 +7164,7 @@ function writeExtension(projectRoot, { id, key = null, content = "", mode = "app
     return { ok: true, id: ext.id, key, etag: computeEtag(finalRaw2) };
   }
   const fn = singleFileNameOf(ext.mode);
-  const filePath = path13.join(extDir, fn);
+  const filePath = path16.join(extDir, fn);
   const prevClean = stripFingerprints(readTextSafe(filePath) || "").trimEnd();
   let nextClean;
   if (ext.mode === "journal" || mode === "append") {
@@ -5432,17 +7192,17 @@ function removeExtension(projectRoot, id, { deleteFiles = false } = {}) {
   writeRegistryDshFormat(regPath, next);
   if (deleteFiles) {
     const paths = resolveProjectPaths(projectRoot, manifest);
-    const extDir = path13.join(paths.extensionsDir, id);
-    if (isUnderReal(paths.extensionsDir, extDir) && fs11.existsSync(extDir)) {
-      fs11.rmSync(extDir, { recursive: true, force: true });
+    const extDir = path16.join(paths.extensionsDir, id);
+    if (isUnderReal(paths.extensionsDir, extDir) && fs14.existsSync(extDir)) {
+      fs14.rmSync(extDir, { recursive: true, force: true });
     }
   }
   return { ok: true, removed: id };
 }
 
 // packages/core/src/search.js
-import fs12 from "node:fs";
-import path14 from "node:path";
+import fs15 from "node:fs";
+import path17 from "node:path";
 function tokenizeQuery(query) {
   const raw = String(query || "").trim().toLowerCase();
   if (!raw) return [];
@@ -5489,20 +7249,68 @@ function scoreDocument(title, body, tokens, isDeprecated = false) {
     snippet
   };
 }
+function currentCard(source, byKey) {
+  let card = source;
+  for (let i = 0; i < 5 && card?.v5.status === "superseded"; i++) {
+    card = byKey.get(card.v5.replacedBy);
+  }
+  return card?.isRetired ? void 0 : card;
+}
+function searchCards(projectRoot, kind, tokens, includeRetired) {
+  const cards = listCards(projectRoot, kind, { includeRetired: true });
+  const byKey = new Map(cards.map((c) => [c.key, c]));
+  const results = /* @__PURE__ */ new Map();
+  for (const source of cards) {
+    const card = includeRetired ? source : currentCard(source, byKey);
+    if (!card) continue;
+    const scored = scoreDocument(`${source.key} ${source.title}`, source.rawClean, tokens, source.isDeprecated);
+    if (!scored) continue;
+    const header = card.v5;
+    const spec = v5StatusSpecOf(header.status);
+    const redirected = source !== card;
+    if (redirected) scored.snippet = (header.summary || card.title).slice(0, 140);
+    if (header.isV5 && spec.weightMultiplier > 0) {
+      scored.score = Number((scored.score * spec.weightMultiplier).toFixed(2));
+    }
+    const warning = spec.inWarningPool || header.status === "unverified";
+    if (warning) scored.snippet = `\u26A0\uFE0F${header.statusLabel}\uFF1A${scored.snippet}`;
+    const previous = results.get(card.key);
+    const hit = {
+      ref: `${kind}:${card.key}`,
+      kind,
+      key: card.key,
+      title: card.title,
+      isDeprecated: card.isDeprecated,
+      v5Status: header.status,
+      statusLabel: header.statusLabel,
+      ...header.replacedBy ? { replacedBy: header.replacedBy } : {},
+      ...warning ? { warning: header.statusLabel } : {},
+      ...scored
+    };
+    const result = !previous || !redirected ? hit : previous;
+    if (previous) {
+      result.score = Math.max(previous.score, scored.score);
+      result.matchedTerms = [.../* @__PURE__ */ new Set([...previous.matchedTerms, ...scored.matchedTerms])];
+    }
+    if (redirected || previous?.redirectedFrom) result.redirectedFrom = previous?.redirectedFrom || source.key;
+    results.set(card.key, result);
+  }
+  return [...results.values()];
+}
 function collectMarkdownFiles(dir, maxFiles = 200) {
   const out = [];
-  if (!dir || !fs12.existsSync(dir)) return out;
+  if (!dir || !fs15.existsSync(dir)) return out;
   function walk(d) {
     if (out.length >= maxFiles) return;
     let entries;
     try {
-      entries = fs12.readdirSync(d, { withFileTypes: true });
+      entries = fs15.readdirSync(d, { withFileTypes: true });
     } catch {
       return;
     }
     for (const ent of entries) {
       if (out.length >= maxFiles) return;
-      const full = path14.join(d, ent.name);
+      const full = path17.join(d, ent.name);
       if (ent.isDirectory()) walk(full);
       else if (ent.isFile() && ent.name.endsWith(".md")) out.push(full);
     }
@@ -5514,7 +7322,9 @@ function searchMemory(projectRoot, {
   query = "",
   scopes = ["active", "journal", "decisions", "goals", "lessons", "principles", "archive", "stash", "extensions"],
   page = 1,
-  pageSize = 20
+  limit,
+  pageSize = limit ?? 20,
+  includeRetired = false
 } = {}) {
   const manifest = readManifest(projectRoot);
   if (!manifest) return { ok: false, error: "\u9879\u76EE\u5C1A\u672A\u521D\u59CB\u5316\u53F0\u8D26\u3002", items: [], total: 0 };
@@ -5531,7 +7341,7 @@ function searchMemory(projectRoot, {
     ["principles", "PRINCIPLES.md", paths.principlesPath, "\u6839\u672C\u539F\u5219"]
   ];
   for (const [kind, key, filePath, title] of singleDocs) {
-    if (!scopeSet.has(kind) || !filePath || !fs12.existsSync(filePath)) continue;
+    if (!scopeSet.has(kind) || !filePath || !fs15.existsSync(filePath)) continue;
     const clean = stripFingerprints(readTextSafe(filePath) || "");
     const scored = scoreDocument(title, clean, tokens, false);
     if (scored) {
@@ -5547,19 +7357,7 @@ function searchMemory(projectRoot, {
   }
   for (const kind of ["decisions", "goals", "lessons"]) {
     if (!scopeSet.has(kind)) continue;
-    for (const card of listCards(projectRoot, kind)) {
-      const scored = scoreDocument(`${card.key} ${card.title}`, card.rawClean, tokens, card.isDeprecated);
-      if (scored) {
-        hits.push({
-          ref: `${kind}:${card.key}`,
-          kind,
-          key: card.key,
-          title: card.title,
-          isDeprecated: card.isDeprecated,
-          ...scored
-        });
-      }
-    }
+    hits.push(...searchCards(projectRoot, kind, tokens, includeRetired));
   }
   const extraDirs = [
     ["archive", paths.archiveDir],
@@ -5568,7 +7366,7 @@ function searchMemory(projectRoot, {
   for (const [kind, dir] of extraDirs) {
     if (!scopeSet.has(kind)) continue;
     for (const file of collectMarkdownFiles(dir)) {
-      const rel = path14.relative(dir, file).replace(/\\/g, "/");
+      const rel = path17.relative(dir, file).replace(/\\/g, "/");
       const clean = stripFingerprints(readTextSafe(file) || "");
       const scored = scoreDocument(rel, clean, tokens, false);
       if (scored) {
@@ -5585,9 +7383,9 @@ function searchMemory(projectRoot, {
   }
   if (scopeSet.has("extensions")) {
     for (const ext of listExtensions(projectRoot)) {
-      const extDir = path14.join(paths.extensionsDir, ext.id);
+      const extDir = path17.join(paths.extensionsDir, ext.id);
       for (const file of collectMarkdownFiles(extDir)) {
-        const rel = path14.relative(extDir, file).replace(/\\/g, "/");
+        const rel = path17.relative(extDir, file).replace(/\\/g, "/");
         const clean = stripFingerprints(readTextSafe(file) || "");
         const scored = scoreDocument(`${ext.id} ${ext.name} ${rel}`, clean, tokens, false);
         if (scored) {
@@ -5620,8 +7418,8 @@ function searchMemory(projectRoot, {
 }
 
 // packages/core/src/file-anchor.js
-import fs13 from "node:fs";
-import path15 from "node:path";
+import fs16 from "node:fs";
+import path18 from "node:path";
 var FILE_ANCHOR_WEIGHTS = {
   firsthand: 3,
   recency: 2,
@@ -5632,6 +7430,21 @@ var FILE_ANCHOR_WEIGHTS = {
 };
 var SIZE_BUDGET_BYTES = 125 * 1024;
 var MAX_SCAN_FILES = 300;
+var SCAN_BUDGET_BY_AREA = Object.freeze({
+  decisions: 800,
+  lessons: 400,
+  goals: 200,
+  handoff: 100,
+  extensions: 100,
+  archive: 800,
+  stash: 400,
+  docs: 400
+});
+var DEFAULT_AREA_BUDGET = MAX_SCAN_FILES;
+function scanBudgetOfArea(area) {
+  const n = SCAN_BUDGET_BY_AREA[area];
+  return typeof n === "number" && n > 0 ? n : DEFAULT_AREA_BUDGET;
+}
 function evidenceLevelOf(text) {
   const src = String(text || "");
   if (/\[(?:本地一手|官方一手|实测一手)\]/.test(src)) return 1;
@@ -5702,29 +7515,36 @@ function scanMemorySurface(projectRoot) {
     { area: "extensions", dir: paths.extensionsDir },
     { area: "stash", dir: paths.stashDir },
     { area: "archive", dir: paths.archiveDir },
-    { area: "docs", dir: path15.join(paths.projectRoot, "docs") }
-  ].filter((r) => r.dir && fs13.existsSync(r.dir));
+    { area: "docs", dir: path18.join(paths.projectRoot, "docs") }
+  ].filter((r) => r.dir && fs16.existsSync(r.dir));
   const files = [];
+  const areaCount = /* @__PURE__ */ new Map();
   function walk(dir, area, depth = 0) {
-    if (files.length >= MAX_SCAN_FILES || depth > 5) return;
+    const budget = scanBudgetOfArea(area);
+    if ((areaCount.get(area) || 0) >= budget || depth > 5) return;
     let entries;
     try {
-      entries = fs13.readdirSync(dir, { withFileTypes: true });
+      entries = fs16.readdirSync(dir, { withFileTypes: true });
     } catch {
       return;
     }
+    entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
     for (const ent of entries) {
-      if (files.length >= MAX_SCAN_FILES) break;
+      if ((areaCount.get(area) || 0) >= budget) break;
       if (ent.name.startsWith(".") || ent.name === "node_modules") continue;
-      const full = path15.join(dir, ent.name);
+      const full = path18.join(dir, ent.name);
       if (ent.isDirectory()) {
         walk(full, area, depth + 1);
       } else if (ent.isFile() && /\.(md|txt)$/i.test(ent.name) && !ent.name.startsWith("_INDEX") && ent.name.toUpperCase() !== "INDEX.MD") {
         try {
-          const stat = fs13.statSync(full);
+          const stat = fs16.statSync(full);
           if (stat.size > 2 * 1024 * 1024) continue;
-          const text = readTextSafe(full) || "";
-          const relPath = path15.relative(paths.projectRoot, full).replace(/\\/g, "/");
+          const isCard = area === "decisions" || area === "lessons" || area === "goals";
+          const text = isCard ? readLocalCard(full, { manifest }, area) : readTextSafe(full);
+          if (text == null) continue;
+          const v5 = isCard ? parseV5Header(text) : null;
+          if (v5 && !v5StatusSpecOf(v5.status).inRegularMap) continue;
+          const relPath = path18.relative(paths.projectRoot, full).replace(/\\/g, "/");
           files.push({
             area,
             name: ent.name,
@@ -5732,8 +7552,10 @@ function scanMemorySurface(projectRoot) {
             absPath: full,
             bytes: stat.size,
             mtimeMs: stat.mtimeMs,
-            text
+            text,
+            ...v5?.isV5 ? { v5 } : {}
           });
+          areaCount.set(area, (areaCount.get(area) || 0) + 1);
         } catch {
         }
       }
@@ -5760,8 +7582,8 @@ function fileAnchorDims(file, allTextsJoined = "") {
     star: starCountOf(file.text)
   };
 }
-function anchorFiles(projectRoot, { focusFiles = [], limit = 12 } = {}) {
-  const items = scanMemorySurface(projectRoot);
+function anchorFiles(projectRoot, { focusFiles = [], limit = 12, items: preScanned = null } = {}) {
+  const items = Array.isArray(preScanned) ? preScanned : scanMemorySurface(projectRoot);
   if (items.length === 0) return [];
   const corpus = items.map((f) => f.text.slice(0, 6e3)).join("\n");
   const rawDims = items.map((f) => fileAnchorDims(f, corpus));
@@ -5770,7 +7592,7 @@ function anchorFiles(projectRoot, { focusFiles = [], limit = 12 } = {}) {
   for (const dk of dimKeys) {
     rankMap[dk] = ranksOf(rawDims.map((d) => d[dk]));
   }
-  const focusNames = (focusFiles || []).map((f) => path15.basename(String(f || "")).toLowerCase()).filter(Boolean);
+  const focusNames = (focusFiles || []).map((f) => path18.basename(String(f || "")).toLowerCase()).filter(Boolean);
   const ranked = items.map((f, idx) => {
     let weightedSum = 0;
     let weightTotal = 0;
@@ -5788,12 +7610,14 @@ function anchorFiles(projectRoot, { focusFiles = [], limit = 12 } = {}) {
     const lowText = f.text.slice(0, 4e3).toLowerCase();
     const focusHit = focusNames.some((n) => lowPath.includes(n) || lowText.includes(n));
     if (focusHit) score = Math.min(1, score + 0.15);
-    const firstHeading = (f.text.match(/^#{1,2}\s+(.+)$/m)?.[1] || f.name).trim().slice(0, 60);
+    if (f.v5) score *= v5StatusSpecOf(f.v5.status).weightMultiplier;
+    const firstHeading = (f.text.match(/^#{1,2}\s+(.+)$/m)?.[1] || f.name).replace(/\s*<!--(?:ledger|dsh)-id:[^>]+-->/g, "").trim().slice(0, 60);
     return {
       area: f.area,
       relPath: f.relPath,
       name: f.name,
       title: firstHeading,
+      ...f.v5 ? { v5Status: f.v5.status, statusLabel: f.v5.statusLabel } : {},
       bytes: f.bytes,
       score: Number((score * 100).toFixed(1)),
       focusHit,
@@ -5801,11 +7625,17 @@ function anchorFiles(projectRoot, { focusFiles = [], limit = 12 } = {}) {
       dimRanks
     };
   });
-  ranked.sort((a, b) => b.score - a.score);
+  ranked.sort((a, b) => b.score - a.score || (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
   return ranked.slice(0, Math.max(1, limit));
 }
+function areaInventoryOf(items) {
+  const map = /* @__PURE__ */ new Map();
+  for (const f of items || []) map.set(f.area, (map.get(f.area) || 0) + 1);
+  return Array.from(map.entries()).map(([area, count]) => ({ area, count }));
+}
 function renderSurfaceMap(projectRoot, { focusFiles = [], limit = 8 } = {}) {
-  const anchored = anchorFiles(projectRoot, { focusFiles, limit });
+  const items = scanMemorySurface(projectRoot);
+  const anchored = anchorFiles(projectRoot, { focusFiles, limit, items });
   if (anchored.length === 0) return "";
   const lines = [
     "### \u6587\u4EF6\u951A\u5B9A \xB7 \u8BB0\u5FC6\u9762\u6750\u6599\u5730\u56FE\u4E0E\u5EFA\u8BAE\u9605\u8BFB\u987A\u5E8F\uFF08\u516D\u7EF4\u76F8\u5BF9\u79E9\uFF09",
@@ -5814,12 +7644,19 @@ function renderSurfaceMap(projectRoot, { focusFiles = [], limit = 8 } = {}) {
   for (let i = 0; i < anchored.length; i++) {
     const a = anchored[i];
     const tags = [];
+    if (a.statusLabel) tags.push((a.v5Status === "unverified" ? "\u26A0\uFE0F" : "") + a.statusLabel);
     if (a.dims.firsthand === 1) tags.push("\u4E00\u624B");
     if (a.dims.generation) tags.push(`D${a.dims.generation}`);
     if (a.dims.star > 0) tags.push("\u2605".repeat(a.dims.star));
     if (a.focusHit) tags.push("\u5F53\u524D\u805A\u7126");
     const tagPart = tags.length > 0 ? ` [${tags.join(" \xB7 ")}]` : "";
     lines.push(`${i + 1}. \`${a.relPath}\`\uFF08${a.score} \u5206 \xB7 ${a.area}${tagPart}\uFF09\u2014 ${a.title}`);
+  }
+  const inv = areaInventoryOf(items);
+  if (inv.length > 0) {
+    lines.push(
+      `\u2605 \u5019\u9009\u9762\u8986\u76D6\uFF08\u5171 ${items.length} \u4EFD\uFF09\uFF1A${inv.map((x) => `${x.area} ${x.count}`).join(" \xB7 ")}\u3002\u4E0A\u9762\u53EA\u6309\u516D\u7EF4\u76F8\u5BF9\u79E9\u5217\u51FA\u524D ${anchored.length} \u6761 \u2014\u2014 **\u5206\u6570\u53EA\u51B3\u5B9A\u987A\u5E8F\uFF0C\u4E0D\u51B3\u5B9A\u54EA\u4E9B\u9762\u503C\u5F97\u770B**\uFF1B\u5176\u4F59\u9762\u8BF7\u7528 \`ledger_search\` \u641C\u3001\`ledger_read\` \u8BFB\u539F\u6587\u3002`
+    );
   }
   return lines.join("\n");
 }
@@ -5913,7 +7750,7 @@ ${tips}`;
 }
 
 // packages/core/src/tail-focus.js
-import fs14 from "node:fs";
+import fs17 from "node:fs";
 var TAIL_RATIO = 0.16;
 var TAIL_BUDGET_RATIO = 0.48;
 var SHORT_CONTINUE_RE = /^(?:继续(?:工作|推进|干活|吧|修|开发)?|开工(?:吧|了)?|开始(?:吧)?|好的?|可以|行|没问题|照办|按你说的(?:做|修|改|推进)?|下一步|接着(?:做|干|推进)?|go|ok|yes|continue|proceed|done)[。！!,.，\s]*$/i;
@@ -5948,54 +7785,54 @@ function isCheckpointEvent(ev) {
   return tp === "CHECKPOINT" || tp.includes("COMPACT") || ev.source === "SYSTEM" && String(ev.content || "").includes("Conversation compacted");
 }
 function extractCycleTailFocus(transcriptPath, { justCompacted = false, nowMs = Date.now(), tailRatio = TAIL_RATIO, touchedFiles = [] } = {}) {
-  if (!transcriptPath || !fs14.existsSync(transcriptPath)) {
+  if (!transcriptPath || !fs17.existsSync(transcriptPath)) {
     return { available: false, substantiveRequests: [], tailUserRequests: [], recentFiles: touchedFiles.slice(-8) };
   }
   let raw = "";
   try {
-    raw = fs14.readFileSync(transcriptPath, "utf8");
+    raw = fs17.readFileSync(transcriptPath, "utf8");
   } catch {
     return { available: false, substantiveRequests: [], tailUserRequests: [], recentFiles: touchedFiles.slice(-8) };
   }
-  const events = [];
+  const events2 = [];
   for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue;
     try {
       const obj = JSON.parse(line);
-      events.push(obj);
+      events2.push(obj);
     } catch {
     }
   }
-  if (events.length === 0) {
+  if (events2.length === 0) {
     return { available: false, substantiveRequests: [], tailUserRequests: [], recentFiles: touchedFiles.slice(-8) };
   }
   const cpIndices = [];
-  for (let i = 0; i < events.length; i++) {
-    if (isCheckpointEvent(events[i]) && !String(events[i].content || "").startsWith("# Browser Session Checkpoint")) {
+  for (let i = 0; i < events2.length; i++) {
+    if (isCheckpointEvent(events2[i]) && !String(events2[i].content || "").startsWith("# Browser Session Checkpoint")) {
       cpIndices.push(i);
     }
   }
   let cycleStartIdx = 0;
-  let cycleEndIdx = events.length - 1;
-  let postCpStartIdx = events.length;
+  let cycleEndIdx = events2.length - 1;
+  let postCpStartIdx = events2.length;
   if (cpIndices.length > 0) {
     const lastCp = cpIndices[cpIndices.length - 1];
-    if (justCompacted && events.length - 1 - lastCp <= 12) {
+    if (justCompacted && events2.length - 1 - lastCp <= 12) {
       cycleStartIdx = cpIndices.length >= 2 ? cpIndices[cpIndices.length - 2] + 1 : 0;
       cycleEndIdx = Math.max(cycleStartIdx, lastCp - 1);
       postCpStartIdx = lastCp + 1;
     } else {
       cycleStartIdx = lastCp + 1;
-      cycleEndIdx = events.length - 1;
+      cycleEndIdx = events2.length - 1;
     }
   }
-  const cycleEvents = events.slice(cycleStartIdx, cycleEndIdx + 1);
-  const postCpEvents = postCpStartIdx < events.length ? events.slice(postCpStartIdx) : [];
+  const cycleEvents = events2.slice(cycleStartIdx, cycleEndIdx + 1);
+  const postCpEvents = postCpStartIdx < events2.length ? events2.slice(postCpStartIdx) : [];
   const totalCycleLen = cycleEvents.length;
   const tailCount = Math.max(8, Math.ceil(totalCycleLen * Math.max(0.05, Math.min(0.5, tailRatio))));
   const tailStartLocal = Math.max(0, totalCycleLen - tailCount);
-  const cycleStartSeq = events[cycleStartIdx]?.step_index ?? cycleStartIdx;
-  const cycleEndSeq = events[cycleEndIdx]?.step_index ?? cycleEndIdx;
+  const cycleStartSeq = events2[cycleStartIdx]?.step_index ?? cycleStartIdx;
+  const cycleEndSeq = events2[cycleEndIdx]?.step_index ?? cycleEndIdx;
   const tailStartSeq = cycleEvents[tailStartLocal]?.step_index ?? cycleStartSeq;
   const allUserRequests = [];
   const collectUser = (ev, inTail, postCp = false) => {
@@ -6078,7 +7915,7 @@ function renderTailFocusSection(focus, { maxChars = 4200, maxItemChars = 480 } =
     `### \u{1F3AF} \u538B\u524D\u672B\u5C3E 16% \u5C3E\u6BB5\u552F\u4E00\u6D3B\u8DC3\u7126\u70B9\uFF08\u9AD8\u6743\u91CD\u7F6E\u9876 \xB7 seq ${focus.tailStartSeq}\u2013${focus.cycleEndSeq}\uFF0C\u5171 ${focus.tailSteps}/${focus.totalCycleSteps} \u6B65\uFF09`,
     "> **\u65F6\u95F4\u6743\u91CD\u89C4\u5219**\uFF1A\u4E0B\u65B9\u8BB0\u5F55\u5DF2\u6309\u771F\u5B9E\u53D1\u751F\u65F6\u95F4\u4ECE\u8FD1\u5230\u8FDC/\u5E26\u300C\u8DDD\u4ECA\u591A\u4E45\u300D\u6807\u660E\uFF1B\u6D89\u53CA\u591A\u4EFB\u52A1\u51B2\u7A81\u65F6\uFF0C**\u5C3E\u6BB5\u6700\u65B0\u5B9E\u8D28\u6307\u4EE4\u6743\u91CD\u6700\u9AD8**\u3002"
   ];
-  const clip = (s, n) => s.length > n ? s.slice(0, n - 1) + "\u2026" : s;
+  const clip2 = (s, n) => s.length > n ? s.slice(0, n - 1) + "\u2026" : s;
   if (focus.latestRawUser && focus.latestRawUser.isShortContinue) {
     lines.push(
       `- **\u7528\u6237\u6700\u540E\u53D1\u8A00**\uFF08\`${focus.latestRawUser.time || "?"}\`${focus.latestRawUser.age ? ` \xB7 ${focus.latestRawUser.age}` : ""} \xB7 seq ${focus.latestRawUser.seq}\uFF09\uFF1A\`${focus.latestRawUser.text}\`\uFF08\u77ED\u6307\u4EE4 \u2192 \u5DF2\u81EA\u52A8\u5411\u4E0A\u7A7F\u900F\u5B9A\u4F4D\u539F\u9700\u6C42\uFF09`
@@ -6091,13 +7928,13 @@ function renderTailFocusSection(focus, { maxChars = 4200, maxItemChars = 480 } =
       const req = rev[i];
       const tag = i === 0 ? "\u2605 \u5F53\u524D\u7126\u70B9" : focus.penetratedFrom84 ? "\u7A7F\u900F\u539F\u9700\u6C42" : "\u5C3E\u6BB5\u524D\u7EED";
       const timePart = req.time ? `\`${req.time}\`\uFF08${req.age}\uFF09` : `seq ${req.seq}`;
-      lines.push(`  - [${tag} \xB7 ${timePart}] ${clip(req.text, maxItemChars)}`);
+      lines.push(`  - [${tag} \xB7 ${timePart}] ${clip2(req.text, maxItemChars)}`);
     }
   }
   if (focus.lastModelReply) {
     const r = focus.lastModelReply;
     lines.push(
-      `- **\u538B\u524D\u6A21\u578B\u6700\u540E\u8FDB\u5EA6\u5B9E\u5F55\uFF08L1 \u6EDE\u540E\u81EA\u52A8\u8865\u4F4D \xB7 ${r.time || `seq ${r.seq}`}${r.age ? ` \xB7 ${r.age}` : ""}\uFF09**\uFF1A${clip(r.snippet, 260)}`
+      `- **\u538B\u524D\u6A21\u578B\u6700\u540E\u8FDB\u5EA6\u5B9E\u5F55\uFF08L1 \u6EDE\u540E\u81EA\u52A8\u8865\u4F4D \xB7 ${r.time || `seq ${r.seq}`}${r.age ? ` \xB7 ${r.age}` : ""}\uFF09**\uFF1A${clip2(r.snippet, 260)}`
     );
   }
   if (focus.recentFiles && focus.recentFiles.length > 0) {
@@ -6173,14 +8010,15 @@ function detectStaleLedgerBanners(activeContent, { latestActivityMs = 0, nowMs =
 }
 
 // packages/core/src/compactor.js
-import fs15 from "node:fs";
-import path16 from "node:path";
+import fs18 from "node:fs";
+import path19 from "node:path";
+import { randomUUID } from "node:crypto";
 var CAPSULE_DIR_NAME = "capsules";
 function shadowedStorePath() {
-  return path16.join(getPluginDataDir(), "shadowed.json");
+  return path19.join(getPluginDataDir(), "shadowed.json");
 }
 function cycleStorePath() {
-  return path16.join(getPluginDataDir(), "compaction-cycles.json");
+  return path19.join(getPluginDataDir(), "compaction-cycles.json");
 }
 function capsuleDirRel(manifest, now = /* @__PURE__ */ new Date()) {
   if (!manifest) return null;
@@ -6217,7 +8055,7 @@ function markCycleEvent(conversationId, kind, atMs = Date.now()) {
   if (!conversationId) return null;
   if (kind === "flush") return saveCycleState(conversationId, { flushedAt: atMs });
   if (kind === "triage") return saveCycleState(conversationId, { triagedAt: atMs });
-  if (kind === "modify") return saveCycleState(conversationId, { fileModifiedAt: atMs });
+  if (kind === "modify") return saveCycleState(conversationId, { fileModifiedAt: atMs, flushedAt: 0, triagedAt: 0 });
   return loadCycleState(conversationId);
 }
 function evaluateCompactionGate(conversationId, settings, { nowMs = Date.now(), force = false } = {}) {
@@ -6233,9 +8071,9 @@ function evaluateCompactionGate(conversationId, settings, { nowMs = Date.now(), 
   }
   const missing = [];
   const flushedThisCycle = cycle.flushedAt > cycle.lastCompactCycleAt && cycle.flushedAt >= cycle.fileModifiedAt;
-  const triagedThisCycle = cycle.triagedAt > cycle.lastCompactCycleAt;
+  const triagedThisCycle = cycle.triagedAt > cycle.lastCompactCycleAt && cycle.triagedAt >= cycle.fileModifiedAt;
   if (!flushedThisCycle) {
-    missing.push("ledger_write / ledger_log_write\uFF08\u672C\u5468\u671F\u8FDB\u5C55\u5C1A\u672A\u843D\u76D8\u53F0\u8D26\u4E0E L1 \u5C0F\u7ED3\uFF09");
+    missing.push("ledger_write / ledger_log_write\uFF08\u672C\u5468\u671F\u8FDB\u5C55\u5C1A\u672A\u843D\u76D8\u53F0\u8D26\u6216 L1 \u5C0F\u7ED3\uFF09");
   }
   if (!triagedThisCycle) {
     missing.push("ledger_triage\uFF08\u672C\u5468\u671F\u5C1A\u672A\u6267\u884C\u7559/\u843D/\u4E22\u5206\u6D41\uFF09");
@@ -6267,15 +8105,16 @@ function persistCapsuleArtifact(projectRoot, conversationId, {
   now = /* @__PURE__ */ new Date(),
   startSeq = 0,
   endSeq = 0,
-  transcriptPath = null
+  transcriptPath = null,
+  platform = null
 } = {}) {
   const manifest = readManifest(projectRoot);
   if (!manifest) return { ok: false, skipped: "no_manifest" };
   const paths = resolveProjectPaths(projectRoot, manifest);
-  const settings = resolveEffectiveSettings(manifest);
+  const settings = resolveEffectiveSettings(manifest, null, platform);
   const dirRel = capsuleDirRel(manifest, now);
   if (!dirRel) return { ok: false, skipped: "no_log_dir" };
-  const absDir = path16.join(paths.memoryRoot, dirRel);
+  const absDir = path19.join(paths.memoryRoot, dirRel);
   if (!isUnderReal(paths.memoryRoot, absDir)) {
     throw new Error(`\u5B89\u5168\u62D2\u7EDD\uFF1A\u80F6\u56CA\u843D\u76D8\u76EE\u5F55\u8D8A\u754C (${dirRel})`);
   }
@@ -6283,10 +8122,10 @@ function persistCapsuleArtifact(projectRoot, conversationId, {
   const timeStr = formatLocalTime(now, true);
   const stampFile = timeStr.replace(/[: ]/g, "-").replace(/-(\d{2})-(\d{2})-(\d{2})$/, "-$1$2$3");
   const shortSid = String(conversationId || "local").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 8) || "local";
-  const fileName = `${stampFile}-${shortSid}.md`;
-  const absPath = path16.join(absDir, fileName);
+  const fileName = `${stampFile}-${shortSid}-${randomUUID()}.md`;
+  const absPath = path19.join(absDir, fileName);
   const capRelInMem = `${dirRel}/${fileName}`;
-  const capRelFromProj = path16.relative(paths.projectRoot, absPath).replace(/\\/g, "/");
+  const capRelFromProj = path19.relative(paths.projectRoot, absPath).replace(/\\/g, "/");
   const cap = loadCapsule(conversationId);
   const keeps = getTriageKeep(conversationId);
   const handoff = getLatestHandoff(projectRoot);
@@ -6301,8 +8140,8 @@ function persistCapsuleArtifact(projectRoot, conversationId, {
     "",
     `> **\u6765\u6E90**\uFF1A${formatSourceLabel(source)}`,
     `> **\u4F1A\u8BDD**\uFF1A\`${conversationId}\``,
-    `> **\u8986\u76D6\u533A\u95F4**\uFF1Aseq ${startSeq}\u2013${endSeq}`,
-    `> **\u8FD9\u662F\u4EC0\u4E48**\uFF1A\u538B\u7F29\u524D\u90A3\u4E00\u77AC\u7684\u9010\u5B57\u539F\u4EF6\u7D20\u6750\uFF08\u7528\u6237\u539F\u8BDD / \u62A5\u9519\u539F\u6587 / \u53D8\u66F4\u6587\u4EF6 / \u5206\u6D41\u4FDD\u7559 / \u78C1\u76D8\u771F\u6E90\u5165\u53E3\uFF09\u3002\u672C\u6587\u4EF6\u6C38\u4E0D\u8986\u5199\u3001\u6C38\u4E0D\u81EA\u52A8\u6CE8\u5165\u5168\u6587\uFF1B\u9700\u8FD8\u539F\u73B0\u573A\u65F6\u76F4\u63A5\u8BFB\u53D6\u539F\u4EF6\u3002`,
+    `> **\u8986\u76D6\u533A\u95F4**\uFF1A${transcriptPath && endSeq > 0 ? `seq ${startSeq}\u2013${endSeq}` : "\u5BBF\u4E3B\u672A\u63D0\u4F9B\u53EF\u5B9A\u4F4D\u533A\u95F4"}`,
+    `> **\u8FD9\u662F\u4EC0\u4E48**\uFF1A\u9650\u91CF\u91C7\u96C6\u7684\u7528\u6237\u539F\u8BDD / \u62A5\u9519\u539F\u6587 / \u53D8\u66F4\u6587\u4EF6 / \u5206\u6D41\u4FDD\u7559 / \u78C1\u76D8\u771F\u6E90\u5165\u53E3\uFF0C\u4E0D\u7B49\u4E8E\u5B8C\u6574\u4F1A\u8BDD\u3002`,
     ""
   ];
   if (keeps.length > 0) {
@@ -6349,11 +8188,11 @@ function persistCapsuleArtifact(projectRoot, conversationId, {
   lines.push(`- \u6D3B\u8DC3\u53F0\u8D26\uFF1A\`${paths.activePath}\``);
   if (paths.decisionsDir) lines.push(`- \u5173\u952E\u51B3\u7B56\u5361\uFF1A\`${paths.decisionsDir}\``);
   lines.push(`- \u5F52\u6863\u76EE\u5F55\uFF1A\`${paths.archiveDir}\``);
-  lines.push(`- \u6D3B\u52A8\u65E5\u5FD7\uFF08\u542B L4 \u5168\u91CF\u7528\u6237\u6D88\u606F\uFF09\uFF1A\`${paths.logDir}\``);
+  lines.push(`- \u6D3B\u52A8\u65E5\u5FD7\uFF08\u6309\u5E73\u53F0\u4E0E\u65E5\u5FD7\u914D\u7F6E\u91C7\u96C6\uFF09\uFF1A\`${paths.logDir}\``);
   lines.push(`- \u5386\u6B21\u9010\u5B57\u80F6\u56CA\u76EE\u5F55\uFF1A\`${absDir}\``);
   if (handoff) lines.push(`- \u6700\u65B0\u4EA4\u63A5\u5355\uFF1A\`${handoff.absPath}\``);
   const officialPath = transcriptPath || cap.transcriptPath || resolveTranscriptPath(conversationId);
-  if (officialPath) lines.push(`- \u5B98\u65B9\u4F1A\u8BDD\u539F\u4EF6\uFF08\u6700\u540E\u5E95\u724C\uFF09\uFF1A\`${officialPath}\``);
+  if (officialPath && fs18.existsSync(officialPath)) lines.push(`- \u5BBF\u4E3B\u4F1A\u8BDD\u539F\u4EF6\uFF1A\`${officialPath}\``);
   lines.push("");
   const body = lines.join("\n");
   const finalRaw = settings.autoStampFingerprint && manifest.projectId ? stampFingerprint(body, { kind: "capsule", project: manifest.projectId, key: capRelInMem, brand: fingerprintBrandOf(manifest) }) : body;
@@ -6376,11 +8215,12 @@ function persistCapsuleArtifact(projectRoot, conversationId, {
   };
 }
 function formatSourceLabel(source) {
+  const warning = /^auto:(\d+%)$/.exec(source);
+  if (warning) return `\u81EA\u52A8\uFF08${warning[1]} \u8B66\u6212\u7EBF\u9884\u56FA\u5316\uFF09`;
   const map = {
     manual: "\u624B\u52A8\uFF08ledger_compact\uFF09",
     "manual:slash-compact": "\u624B\u52A8\uFF08/compact \u89E6\u53D1\u6355\u83B7\uFF09",
-    "auto:90%": "\u81EA\u52A8\uFF0890% \u8B66\u6212\u7EBF\u9884\u56FA\u5316\uFF09",
-    "auto:official-captured": "\u81EA\u52A8\uFF08\u6355\u83B7\u5B98\u65B9 100% \u538B\u7F29\uFF09",
+    "auto:official-captured": "\u81EA\u52A8\uFF08\u6355\u83B7\u5BBF\u4E3B\u538B\u7F29\uFF09",
     "auto:token-drop": "\u81EA\u52A8\uFF08Token \u9AA4\u964D\u6355\u83B7\u5B98\u65B9\u538B\u7F29\uFF09"
   };
   return map[source] || String(source || "unknown");
@@ -6412,7 +8252,7 @@ function recordShadowedSegment({
   const list = Array.isArray(store.bySession[key]) ? [...store.bySession[key]] : [];
   const lo = Math.min(Number(startSeq) || 0, Number(endSeq) || 0);
   const hi = Math.max(Number(startSeq) || 0, Number(endSeq) || 0);
-  const sumSeq = Number.isFinite(Number(summarySeq)) ? Number(summarySeq) : hi;
+  const sumSeq = summarySeq != null && Number.isFinite(Number(summarySeq)) ? Number(summarySeq) : hi;
   const existing = list.find((x) => x.summarySeq === sumSeq && x.source === source);
   if (existing) return existing;
   const rec = {
@@ -6438,11 +8278,11 @@ function renderShadowedIndex(conversationId, { transcriptPath = null, maxShown =
   const shown = folded > 0 ? list.slice(list.length - idxMax) : list;
   if (compact) {
     const latest = list[list.length - 1];
-    return `> \u{1F9ED} **\u88AB\u538B\u6BB5\u8DEF\u6807\uFF08\u5171 ${list.length} \u6BB5\uFF0C\u6700\u8FD1\uFF1Aseq ${latest.start}\u2013${latest.end}\uFF09**\uFF1A\u9010\u5B57\u539F\u6587\u672A\u4E22\u5931\uFF0C\u6309\u9700\u7528 \`ledger_recall({mode:"index", fromSeq:${latest.start}, toSeq:${latest.end}})\`` + (latest.capRel ? ` \u6216\u8BFB\u80F6\u56CA \`${latest.capRel}\`` : "") + "\u3002";
+    return `> \u{1F9ED} **\u88AB\u538B\u6BB5\u8DEF\u6807\uFF08\u5171 ${list.length} \u6BB5\uFF0C\u6700\u8FD1\uFF1Aseq ${latest.start}\u2013${latest.end}\uFF09**\uFF1A\u8F68\u8FF9\u53EF\u7528\u65F6\u6309\u9700\u7528 \`ledger_recall({mode:"index", fromSeq:${latest.start}, toSeq:${latest.end}})\`` + (latest.capRel ? ` \u6216\u8BFB\u80F6\u56CA \`${latest.capRel}\`` : "") + "\u3002";
   }
   const lines = [
     "### \u2605 \u88AB\u538B\u6389\u7684\u5386\u53F2\uFF1A\u53EF\u4EE5\u6309\u9700\u8BFB\u56DE\u539F\u6587\uFF08\u4E0D\u53EA\u662F\u6458\u8981\uFF09",
-    "\u4E0B\u9762\u6BCF\u4E00\u6BB5\u5DF2\u88AB\u538B\u7F29\u6362\u4E0B\uFF0C\u4F46**\u9010\u5B57\u539F\u6587\uFF08\u542B\u63A8\u7406\u8FC7\u7A0B\uFF09\u4ECD\u5728\u4F1A\u8BDD\u65E5\u5FD7\u4E0E\u80F6\u56CA\u539F\u4EF6\u91CC**\u3002\u9047\u7EC6\u8282\u62FF\u4E0D\u51C6\u65F6\u8BF7\u4E3B\u52A8\u56DE\u67E5\uFF0C\u7981\u6B62\u51ED\u5370\u8C61\u731C\u6D4B\uFF1A"
+    "\u4EE5\u4E0B\u4E3A\u6355\u83B7\u5230\u7684\u5386\u53F2\u533A\u95F4\u3002\u8F68\u8FF9\u4FDD\u7559\u60C5\u51B5\u7531\u5BBF\u4E3B\u51B3\u5B9A\uFF1B\u7F3A\u5931\u65F6\u53EF\u8BFB\u80F6\u56CA\u6458\u5F55\u3002"
   ];
   for (const x of shown) {
     const hm = formatLocalTime(x.at || Date.now(), false).slice(5);
@@ -6458,7 +8298,7 @@ function renderShadowedIndex(conversationId, { transcriptPath = null, maxShown =
     );
   }
   const officialPath = transcriptPath || resolveTranscriptPath(conversationId);
-  if (officialPath && fs15.existsSync(officialPath)) {
+  if (officialPath && fs18.existsSync(officialPath)) {
     lines.push(`> \u2605 **\u5B98\u65B9\u4F1A\u8BDD\u539F\u4EF6**\uFF08\u6700\u540E\u56DE\u6EAF\u5E95\u724C\uFF09\uFF1A\`${officialPath}\``);
   }
   return lines.join("\n");
@@ -6470,17 +8310,20 @@ function runHighFidelityCompaction({
   transcriptPath = null,
   note = "",
   force = false,
-  previousTokens = 0
+  previousTokens = 0,
+  tokensBefore = 0,
+  platform = null
 } = {}) {
   const cid = conversationId || "default";
   const manifest = projectRoot ? readManifest(projectRoot) : null;
-  const settings = resolveEffectiveSettings(manifest);
+  const settings = resolveEffectiveSettings(manifest, null, platform);
   const now = /* @__PURE__ */ new Date();
   const nowMs = now.getTime();
-  const isPostOfficial = source === "auto:official-captured" || source === "auto:token-drop" || source === "manual:slash-compact";
+  const isPostOfficial = source === "auto:official-captured" || source === "auto:token-drop" || source === "manual:slash-compact" || source.endsWith(":post-compact");
+  const preOnly = /^auto:\d+%$/.test(source) || source.endsWith(":pre-compact");
   const gate = evaluateCompactionGate(cid, settings, {
     nowMs,
-    force: force || isPostOfficial || source === "auto:90%"
+    force: force || isPostOfficial || preOnly
   });
   if (!gate.allowed) {
     return {
@@ -6491,7 +8334,7 @@ function runHighFidelityCompaction({
       missing: gate.missing
     };
   }
-  const resolvedTranscript = transcriptPath || resolveTranscriptPath(cid);
+  const resolvedTranscript = resolveTranscriptPath(cid, transcriptPath);
   const pressure = estimateTranscriptPressure(resolvedTranscript, settings.estimatedContextChars, {
     compactionLimitTokens: settings.compactionLimitTokens || null
   });
@@ -6503,28 +8346,29 @@ function runHighFidelityCompaction({
     });
   }
   const cycle = loadCycleState(cid);
-  const endSeq = Math.max(pressure.lastStepIdx || 0, cycle.lastShadowedEndSeq || 0);
-  const startSeq = Math.min(endSeq, Math.max(1, (cycle.lastShadowedEndSeq || 0) + 1));
+  const endSeq = isPostOfficial && pressure.lastCompactStepIndex > (cycle.lastShadowedEndSeq || 0) ? pressure.lastCompactStepIndex : pressure.lastStepIdx || 0;
+  const startSeq = cycle.lastShadowedEndSeq > 0 ? cycle.lastShadowedEndSeq + 1 : 0;
   const nodes = Math.max(1, endSeq - startSeq + 1);
   const curTokens = pressure.mode === "tokens" ? pressure.activeContextTokens || 0 : 0;
-  const shadowedTokens = isPostOfficial ? Math.max(0, (previousTokens || 0) - curTokens) : curTokens;
+  const shadowedTokens = isPostOfficial ? curTokens > 0 ? Math.max(0, (previousTokens || cycle.tokensBefore || 0) - curTokens) : 0 : curTokens;
   let capsuleArtifact = { ok: false, skipped: "no_project" };
-  if (projectRoot && manifest) {
+  if (projectRoot && manifest && settings.highFidelityCompact !== false) {
     capsuleArtifact = persistCapsuleArtifact(projectRoot, cid, {
       source,
+      platform,
       now,
-      startSeq,
+      startSeq: Math.min(startSeq, endSeq),
       endSeq,
       transcriptPath: resolvedTranscript
     });
   }
   let shadowedRecord = null;
-  if (isPostOfficial || source === "manual") {
+  if ((isPostOfficial || source === "manual") && pressure.available && endSeq > 0 && endSeq >= startSeq) {
     shadowedRecord = recordShadowedSegment({
       conversationId: cid,
       startSeq,
       endSeq,
-      summarySeq: pressure.lastCompactStepIndex || endSeq,
+      summarySeq: endSeq,
       nodes,
       shadowedTokens,
       source,
@@ -6532,7 +8376,7 @@ function runHighFidelityCompaction({
       at: nowMs
     });
   }
-  const nextCycleCount = source === "auto:90%" ? cycle.cycleCount || 0 : (cycle.cycleCount || 0) + 1;
+  const nextCycleCount = (cycle.cycleCount || 0) + (preOnly ? 0 : 1);
   let decayResult = { archivedCount: 0 };
   if ((isPostOfficial || source === "manual") && projectRoot && manifest) {
     decayResult = decayExpiredTriageKeep(projectRoot, cid, {
@@ -6541,9 +8385,17 @@ function runHighFidelityCompaction({
     });
   }
   const updatedCycle = saveCycleState(cid, {
-    ...source === "auto:90%" ? { lastPreSolidifyAt: nowMs } : {
+    ...preOnly ? {
+      lastPreSolidifyAt: nowMs,
+      tokensBefore: tokensBefore || curTokens,
+      preCapsule: capsuleArtifact.ok ? capsuleArtifact.capRelFromProj : null,
+      preProject: projectRoot
+    } : {
       lastCompactCycleAt: nowMs,
-      lastShadowedEndSeq: endSeq,
+      lastShadowedEndSeq: Math.max(endSeq, cycle.lastShadowedEndSeq || 0),
+      tokensBefore: 0,
+      preCapsule: null,
+      preProject: null,
       postCompactAnchorTokens: curTokens,
       cycleCount: nextCycleCount
     }
@@ -6555,7 +8407,7 @@ function runHighFidelityCompaction({
   });
   const capsulePreview = renderCapsuleText(cid, settings);
   const compactFocusBrief = [
-    `\u8BF7\u4FDD\u7559\u5F53\u524D\u9879\u76EE\uFF08${projectRoot ? path16.basename(projectRoot) : "\u672A\u9501\u5B9A"}\uFF09\u7684\u6838\u5FC3\u72B6\u6001\u4E0E\u4EE5\u4E0B\u7EA6\u675F\uFF1A`,
+    `\u8BF7\u4FDD\u7559\u5F53\u524D\u9879\u76EE\uFF08${projectRoot ? path19.basename(projectRoot) : "\u672A\u9501\u5B9A"}\uFF09\u7684\u6838\u5FC3\u72B6\u6001\u4E0E\u4EE5\u4E0B\u7EA6\u675F\uFF1A`,
     ...keeps.length > 0 ? keeps.slice(0, 8).map((k) => `- ${k}`) : ["- \u4FDD\u7559\u672A\u5B8C\u6210\u7684\u4EFB\u52A1\u5217\u8868\u3001\u5173\u952E\u6587\u4EF6\u8DEF\u5F84\u4E0E\u7528\u6237\u65E2\u5B9A\u7EA6\u675F"],
     capsuleArtifact.ok ? `- \u538B\u7F29\u524D\u9010\u5B57\u539F\u4EF6\u5DF2\u843D\u76D8\uFF1A${capsuleArtifact.capRelFromProj}` : ""
   ].filter(Boolean).join("\n");
@@ -6567,24 +8419,29 @@ function runHighFidelityCompaction({
     keepDecay: decayResult,
     pressure,
     capsuleArtifact,
+    preCapsule: isPostOfficial && cycle.preProject === projectRoot ? cycle.preCapsule : null,
     shadowedRecord,
     shadowedMarkdown,
     capsulePreview,
     compactFocusBrief,
-    nextAction: isPostOfficial ? "\u5DF2\u81EA\u52A8\u5B8C\u6210\u5B98\u65B9\u538B\u7F29\u540E\u7684\u80F6\u56CA\u843D\u76D8\u3001\u88AB\u538B\u6BB5\u7D22\u5F15\u767B\u8BB0\u4E0E\u9AD8\u4FDD\u771F\u91CD\u6CE8\u51C6\u5907\u3002" : source === "auto:90%" ? "90% \u8B66\u6212\u7EBF\u4FDD\u9669\u80F6\u56CA\u5DF2\u63D0\u524D\u843D\u76D8\uFF0C\u7B49\u5F85\u5B98\u65B9 100% \u81EA\u52A8\u538B\u7F29\u540E\u81EA\u52A8\u9AD8\u4FDD\u771F\u91CD\u6CE8\u3002" : "\u5468\u671F\u786C\u95E8\u5DF2\u901A\u8FC7\uFF0C\u9010\u5B57\u80F6\u56CA\u6210\u54C1\u4E0E\u88AB\u538B\u6BB5\u7D22\u5F15\u5747\u5DF2\u843D\u76D8\u3002\u5F53\u524D\u53EF\u7EE7\u7EED\u7B49\u5F85\u5B98\u65B9 100% \u81EA\u52A8\u538B\u7F29\uFF0C\u6216\u6309\u9700\u6267\u884C `/compact`\uFF08\u53EF\u9644\u5E26 compactFocusBrief \u4FDD\u7559\u91CD\u70B9\uFF09\u3002"
+    nextAction: [
+      preOnly ? "\u538B\u524D\u4FDD\u62A4\uFF0C\u4E0D\u63A8\u8FDB\u538B\u7F29\u5468\u671F\u3002" : isPostOfficial ? "\u5DF2\u51C6\u5907\u538B\u540E\u6062\u590D\u3002" : "\u5DF2\u5B8C\u6210\u624B\u52A8\u56FA\u5316\uFF0C\u53EF\u9644\u5E26 compactFocusBrief \u6267\u884C\u5BBF\u4E3B\u538B\u7F29\u3002",
+      capsuleArtifact.ok ? "\u80F6\u56CA\u5DF2\u843D\u76D8\u3002" : "\u672A\u751F\u6210\u80F6\u56CA\u3002",
+      shadowedRecord ? "\u5DF2\u767B\u8BB0\u5386\u53F2\u533A\u95F4\u3002" : "\u672A\u65B0\u589E\u5386\u53F2\u533A\u95F4\u3002"
+    ].join("")
   };
 }
 
 // packages/core/src/external-compactor.js
-import fs17 from "node:fs";
-import path19 from "node:path";
+import fs22 from "node:fs";
+import path25 from "node:path";
 
 // packages/core/src/injection.js
-import path18 from "node:path";
+import path24 from "node:path";
 
 // packages/core/src/capabilities.js
-import fs16 from "node:fs";
-import path17 from "node:path";
+import fs19 from "node:fs";
+import path20 from "node:path";
 var PLUGIN_VERSION = CORE_VERSION;
 var CAPABILITY_ITEMS = [
   "active",
@@ -6598,6 +8455,12 @@ var CAPABILITY_ITEMS = [
   "audit-L0-split",
   "capsule-v3",
   "protocol-v4-neutral",
+  "protocol-v5",
+  "v5-state",
+  "v5-memory-map-2",
+  "v5-dynamic-recall",
+  "v5-output-cooling",
+  "post-compact-recovery",
   "recall-two-stage",
   "shadowed-index",
   "epilogue-hook",
@@ -6611,7 +8474,7 @@ var CAPABILITY_ITEMS = [
   "daemon-multi-agent"
 ];
 function capabilitiesFilePath() {
-  return path17.join(getPluginDataDir(), "capabilities.json");
+  return path20.join(getPluginDataDir(), "capabilities.json");
 }
 function writeCapabilityManifest({ toolCount = 23, settingCount = 0, plugin = "ledger-memory" } = {}) {
   const filePath = capabilitiesFilePath();
@@ -6619,15 +8482,15 @@ function writeCapabilityManifest({ toolCount = 23, settingCount = 0, plugin = "l
     schemaVersion: 2,
     plugin,
     version: PLUGIN_VERSION,
-    dshAlignedVersion: "1.7.0",
-    protocolVersion: PROTOCOL_V4,
-    supportedProtocols: [2, 3, 4],
+    dshAlignedVersion: "1.9.0",
+    protocolVersion: PROTOCOL_V5,
+    supportedProtocols: [2, 3, 4, PROTOCOL_V5],
     toolCount,
     settingCount,
     capabilities: CAPABILITY_ITEMS
   };
   const existing = readJsonSafe(filePath, null);
-  if (existing && existing.version === payload.version && existing.plugin === payload.plugin && existing.toolCount === payload.toolCount && existing.settingCount === payload.settingCount && JSON.stringify(existing.capabilities) === JSON.stringify(payload.capabilities)) {
+  if (existing && Object.keys(payload).every((k) => JSON.stringify(existing[k]) === JSON.stringify(payload[k]))) {
     return { ok: true, updated: false, path: filePath, manifest: existing };
   }
   const full = {
@@ -6650,22 +8513,25 @@ function renderUnenabledCapabilitiesAndUpgrade(projectRoot, manifest) {
   const tips = [];
   if (!paths.isV3) {
     tips.push(
-      '\u5F53\u524D\u9879\u76EE\u4E3A V2 \u6241\u5E73\u5E03\u5C40\uFF1B\u5982\u9700\u6E90\u7801\u4E0E\u8BB0\u5FC6\u5B8C\u5168\u9694\u79BB\uFF0C\u53EF\u5411\u4F7F\u7528\u8005\u786E\u8BA4\u540E\u5E72\u8DD1 `ledger_migrate({op:"v3", dryRun:true})`\u3002'
+      `\u5F53\u524D\u9879\u76EE\u4E3A V${protoVer} \u6241\u5E73\u5E03\u5C40\uFF1B\u5982\u9700\u6E90\u7801\u4E0E\u8BB0\u5FC6\u5B8C\u5168\u9694\u79BB\uFF0C\u53EF\u5411\u4F7F\u7528\u8005\u786E\u8BA4\u540E\u5E72\u8DD1 \`ledger_migrate({op:"v3", dryRun:true})\`\u3002`
     );
   } else if (protoVer < PROTOCOL_V4) {
     tips.push(
       '\u5F53\u524D\u9879\u76EE\u4F7F\u7528\u65E7\u7248 V3 \u534F\u8BAE\uFF08`.dsh-ledger.json` + `dsh-fp-*`\uFF09\uFF1B\u5982\u9700\u5347\u7EA7\u4E3A\u8DE8\u5E73\u53F0\u4E2D\u7ACB\u7684 **V4 \u534F\u8BAE**\uFF08`.ledger-memory.json` + `ledger-fp-*`\uFF0C\u8BB0\u5FC6\u76EE\u5F55\u96F6\u642C\u5BB6\uFF09\uFF0C\u53EF\u5411\u4F7F\u7528\u8005\u786E\u8BA4\u540E\u5E72\u8DD1 `ledger_migrate({op:"v4", dryRun:true})`\u3002'
     );
   }
+  if (paths.isV3 && protoVer < PROTOCOL_V5) {
+    tips.push(`V${protoVer} \u53EF\u7EE7\u7EED\u539F\u5730\u4F7F\u7528\uFF0C\u4E0D\u81EA\u52A8\u8FC1\u79FB\u3002\u4EC5\u7ECF\u4F7F\u7528\u8005\u786E\u8BA4\u5347\u7EA7\u540E\uFF0C\u518D\u7528 \`ledger_migrate({op:"v5"})\` \u5206\u6279\u8865\u9F50 11 \u6001\u62AC\u5934\uFF08\u65E0\u5F85\u8865\u5361\u65F6\u76F4\u63A5\u5347\u7EA7\uFF09\u3002`);
+  }
   const unenabled = [];
-  if (!paths.goalsDir || !fs16.existsSync(paths.goalsDir)) {
+  if (!paths.goalsDir || !fs19.existsSync(paths.goalsDir)) {
     unenabled.push("\u76EE\u6807\u6811\uFF08`goals/`\uFF0C\u53EF\u8C03 `ledger_goals` \u542F\u7528\uFF09");
   }
-  if (!paths.lessonsDir || !fs16.existsSync(paths.lessonsDir)) {
+  if (!paths.lessonsDir || !fs19.existsSync(paths.lessonsDir)) {
     unenabled.push("\u7ECF\u9A8C\u6559\u8BAD\u5E93\uFF08`lessons/`\uFF0C\u53EF\u8C03 `ledger_lessons` \u542F\u7528\uFF09");
   }
-  const extReg = path17.join(paths.extensionsDir, "registry.json");
-  if (!fs16.existsSync(extReg)) {
+  const extReg = path20.join(paths.extensionsDir, "registry.json");
+  if (!fs19.existsSync(extReg)) {
     unenabled.push("\u81EA\u5B9A\u4E49\u6269\u5C55\u8BB0\u5FC6\uFF08`extensions/`\uFF0C\u53EF\u8C03 `ledger_extension` \u6302\u8F7D 6 \u79CD\u6A21\u5F0F\uFF09");
   }
   if (unenabled.length > 0) {
@@ -6679,14 +8545,716 @@ function renderUnenabledCapabilitiesAndUpgrade(projectRoot, manifest) {
   ].join("\n");
 }
 
+// packages/core/src/v5-bridge.js
+import path22 from "node:path";
+
+// packages/core/src/v5-state.js
+import fs20 from "node:fs";
+import path21 from "node:path";
+import { execFileSync } from "node:child_process";
+var V5_STATE_MD_REL = "STATE.md";
+var V5_STATE_JSON_REL = "_v5-state-sessions.json";
+var V5_MAX_HOT_SESSIONS = 3;
+function v5GitSnapshot(projectRoot) {
+  if (typeof projectRoot !== "string" || projectRoot === "") return { branch: "", dirtyFiles: [] };
+  const opts = { cwd: projectRoot, encoding: "utf8", timeout: 1500, stdio: ["ignore", "pipe", "ignore"] };
+  let branch = "";
+  let dirtyFiles = [];
+  try {
+    branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], opts).trim();
+  } catch {
+    branch = "";
+  }
+  try {
+    const raw = execFileSync("git", ["status", "--porcelain"], opts).trim();
+    if (raw !== "") {
+      dirtyFiles = raw.split(/\r?\n/).slice(0, 8).map((l) => l.trim());
+    }
+  } catch {
+    dirtyFiles = [];
+  }
+  return { branch, dirtyFiles };
+}
+function v5ActiveWorkCards(memBase, info) {
+  const out = [];
+  const dirs = [
+    { kind: "decision", dirRel: info?.decisionsDir },
+    { kind: "goal", dirRel: info?.goalsDir },
+    { kind: "lesson", dirRel: info?.lessonsDir }
+  ];
+  for (const d of dirs) {
+    if (typeof d.dirRel !== "string" || d.dirRel === "") continue;
+    const dirAbs = path21.resolve(memBase, d.dirRel);
+    if (!isUnderReal2(memBase, dirAbs).ok || !fs20.existsSync(dirAbs)) continue;
+    let names = [];
+    try {
+      names = fs20.readdirSync(dirAbs).filter((f) => f.endsWith(".md") && !/^(?:INDEX|README|SECURITY)\.md$/i.test(f)).sort().reverse().slice(0, 200);
+    } catch {
+      continue;
+    }
+    for (const fileName of names) {
+      const abs = path21.join(dirAbs, fileName);
+      if (!isUnderReal2(memBase, abs).ok) continue;
+      const txt = readLocalCard(abs, info, d.kind + "s");
+      if (txt === void 0) continue;
+      const h = parseV5Header(txt);
+      if (h.status !== "in_progress" && h.status !== "blocked") continue;
+      out.push({
+        key: fileName.replace(/\.md$/i, ""),
+        status: h.status,
+        statusLabel: h.statusLabel,
+        title: h.title || fileName.replace(/\.md$/i, ""),
+        progress: h.progress || h.summary || ""
+      });
+      if (out.length >= 8) return out;
+    }
+  }
+  return out;
+}
+function v5LatestL1Line(memBase, info) {
+  const logRel = info?.logRel || "_ledger-log";
+  const logAbs = path21.resolve(memBase, logRel);
+  if (!isUnderReal2(memBase, logAbs).ok || !fs20.existsSync(logAbs)) return "";
+  try {
+    const months = fs20.readdirSync(logAbs).filter((d) => /^\d{4}-\d{2}$/.test(d)).sort().reverse();
+    for (const m of months) {
+      const mAbs = path21.join(logAbs, m);
+      if (!isUnderReal2(memBase, mAbs).ok) continue;
+      const weeks = fs20.readdirSync(mAbs).filter((d) => /^week\d+$/i.test(d)).sort((a, b) => Number(b.slice(4)) - Number(a.slice(4)));
+      for (const w of weeks) {
+        const fAbs = path21.join(mAbs, w, "L1-turns.md");
+        if (!fs20.existsSync(fAbs) || !isUnderReal2(memBase, fAbs).ok) continue;
+        const txt = readTextSafe2(fAbs) ?? "";
+        const lines = txt.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.startsWith("- "));
+        if (lines.length > 0) return lines[lines.length - 1].slice(0, 200);
+      }
+    }
+  } catch {
+  }
+  return "";
+}
+function readV5HotSessions(memBase, strict = false) {
+  const abs = path21.join(memBase, V5_STATE_JSON_REL);
+  const invalid = strict ? void 0 : [];
+  if (!isUnderReal2(memBase, abs).ok) return invalid;
+  try {
+    const j = JSON.parse(fs20.readFileSync(abs, "utf8"));
+    if (!Array.isArray(j?.sessions)) return invalid;
+    const rows = j.sessions.filter((s) => typeof s?.sessionId === "string" && s.sessionId);
+    if (strict && rows.length !== j.sessions.length) return invalid;
+    return rows.slice(0, V5_MAX_HOT_SESSIONS);
+  } catch (err) {
+    return err.code === "ENOENT" ? [] : invalid;
+  }
+}
+function updateV5SessionHotState(projectRoot, memBase, info, sid, patch = {}) {
+  if (typeof memBase !== "string" || memBase === "") return { ok: false, reason: "memBase \u4E3A\u7A7A" };
+  const sessionId = String(sid || "default");
+  const prevList = readV5HotSessions(memBase, true);
+  if (!prevList) return { ok: false, reason: "\u4F1A\u8BDD\u70ED\u73B0\u573A\u65E0\u6CD5\u5B89\u5168\u8BFB\u53D6\uFF0C\u5DF2\u4FDD\u7559\u539F\u6587\u4EF6" };
+  const existing = prevList.find((x) => x.sessionId === sessionId) ?? {
+    sessionId,
+    cursor: "",
+    deadEnds: [],
+    tempRules: [],
+    nextAction: ""
+  };
+  const normArr = (v, fallback) => Array.isArray(v) ? v.map((s) => String(s ?? "").trim()).filter(Boolean).slice(0, 6) : typeof v === "string" && v.trim() !== "" ? [v.trim()] : fallback;
+  const updated = {
+    sessionId,
+    updatedAt: formatLocalTime(/* @__PURE__ */ new Date()),
+    cursor: typeof patch.cursor === "string" && patch.cursor.trim() !== "" ? patch.cursor.trim() : existing.cursor,
+    deadEnds: patch.deadEnds !== void 0 ? normArr(patch.deadEnds, []) : existing.deadEnds,
+    tempRules: patch.tempRules !== void 0 ? normArr(patch.tempRules, []) : existing.tempRules,
+    nextAction: typeof patch.nextAction === "string" && patch.nextAction.trim() !== "" ? patch.nextAction.trim() : existing.nextAction
+  };
+  const nextList = [updated, ...prevList.filter((x) => x.sessionId !== sessionId)].slice(0, V5_MAX_HOT_SESSIONS);
+  ensureDir(memBase);
+  const saved = writeFileAtomic2(
+    path21.join(memBase, V5_STATE_JSON_REL),
+    `${JSON.stringify({ version: 5, updatedAt: updated.updatedAt, sessions: nextList }, null, 2)}
+`
+  );
+  if (!saved.ok) return saved;
+  return refreshV5StateFile(projectRoot, memBase, info, { sessions: nextList });
+}
+function sessionLabel(id, sessions) {
+  let n = id.startsWith("session-") ? 16 : 8;
+  while (n < id.length && sessions.some((s) => s.sessionId !== id && s.sessionId.startsWith(id.slice(0, n)))) n++;
+  return id.slice(0, n);
+}
+function refreshV5StateFile(projectRoot, memBase, info, opts = {}) {
+  if (typeof memBase !== "string" || memBase === "") return { ok: false };
+  const gitSnap = v5GitSnapshot(projectRoot);
+  const activeCards = v5ActiveWorkCards(memBase, info);
+  const latestL1 = v5LatestL1Line(memBase, info);
+  const meter = readV5WorkMeter(memBase);
+  const sessions = Array.isArray(opts.sessions) ? opts.sessions : readV5HotSessions(memBase);
+  const now = formatLocalTime(/* @__PURE__ */ new Date());
+  const pv = Number.isFinite(info?.manifest?.protocolVersion) ? Math.floor(info.manifest.protocolVersion) : 1;
+  const legacyBacklogCount = scanV5LegacyBacklog(memBase, info).length;
+  const coolingEval = typeof info?.activeText === "string" && info.activeText !== "" ? evaluateV5CoolingCandidates(info.activeText, meter) : { candidates: [] };
+  const lines = [
+    `# \u5F53\u524D\u72B6\u6001\uFF08STATE \xB7 \u81EA\u52A8\u5237\u65B0\u4E8E ${now}\uFF09`,
+    "",
+    "## \u4E00\u3001\u9879\u76EE\u6B64\u523B\u5168\u8C8C\uFF08\u63D2\u4EF6 0 AI \u81EA\u52A8\u805A\u5408\uFF09",
+    `- **\u534F\u8BAE\u4E0E\u523B\u5EA6**\uFF1AV${pv}${legacyBacklogCount > 0 ? `\uFF08\u5F85\u8865 V5 \u62AC\u5934 ${legacyBacklogCount} \u5F20\uFF0C\u53EF\u7528 \`ledger_migrate({op:"v5"})\`\uFF09` : "\uFF08V5 \u62AC\u5934\u5DF2\u9F50\uFF09"} \xB7 **\u5206\u652F**\uFF1A${gitSnap.branch || "\uFF08\u975E Git \u6216\u672A\u68C0\u51FA\uFF09"} \xB7 **\u7D2F\u8BA1\u51C0\u4EA7\u51FA**\uFF1A${meter.ok === false ? meter.reason : meter.cumOutputTokens.toLocaleString("en-US") + " outputTokens"}`
+  ];
+  if (coolingEval.candidates.length > 0) {
+    lines.push(
+      `- **\u51B7\u5374\u5019\u9009\uFF08\u53EF\u7528 \`ledger_archive({blocks:[...]})\` \u4F4E\u95E8\u69DB\u4E0B\u6C89\uFF09**\uFF1A${coolingEval.candidates.slice(0, 4).map((c) => `${c.id}\u300C${c.key}\u300D\u2192${c.suggestedLabel}`).join(" \xB7 ")}`
+    );
+  }
+  if (gitSnap.dirtyFiles.length > 0) {
+    lines.push(`- **\u5DE5\u4F5C\u533A\u8FD1\u671F\u53D8\u52A8**\uFF1A${gitSnap.dirtyFiles.join(" \xB7 ")}`);
+  }
+  if (latestL1 !== "") {
+    lines.push(`- **\u6700\u8FD1 L1 \u7126\u70B9**\uFF1A${latestL1.replace(/^-\s*/, "")}`);
+  }
+  if (activeCards.length > 0) {
+    lines.push("- **\u63A8\u8FDB\u4E2D / \u53D7\u963B\u5361\u7247**\uFF1A");
+    for (const c of activeCards) {
+      lines.push(`  - \`${c.key}\` [${c.statusLabel}] ${c.title}${c.progress ? ` \u2014\u2014 ${c.progress.slice(0, 80)}` : ""}`);
+    }
+  } else {
+    lines.push("- **\u63A8\u8FDB\u4E2D / \u53D7\u963B\u5361\u7247**\uFF1A\uFF08\u6682\u65E0\u663E\u5F0F\u6807\u8BB0 `in_progress` / `blocked` \u7684 V5 \u5361\u7247\uFF09");
+  }
+  const overview = lines.join("\n");
+  lines.push("");
+  lines.push("## \u4E8C\u3001\u6700\u8FD1\u4F1A\u8BDD\u70ED\u73B0\u573A\uFF08\u6309\u4F1A\u8BDD\u9694\u79BB \xB7 \u4FDD\u7559\u6700\u8FD1 3 \u573A\uFF09");
+  if (sessions.length === 0) {
+    lines.push("- \uFF08\u5C1A\u65E0\u4F1A\u8BDD\u70ED\u73B0\u573A\u8BB0\u5F55\uFF1B\u53EF\u5728 `ledger_write` / `ledger_log_write` \u4F20 `hotState` \u987A\u5E26\u5237\u65B0\uFF09");
+  } else {
+    for (const s of sessions) {
+      const shortId = sessionLabel(s.sessionId, sessions);
+      lines.push(`### \u4F1A\u8BDD \`${shortId}\`\uFF08${s.updatedAt || ""}\uFF09`);
+      if (s.cursor) lines.push(`- **\u5F53\u524D\u6E38\u6807**\uFF1A${s.cursor}`);
+      if (s.nextAction) lines.push(`- **\u7D27\u63A5\u7740\u505A**\uFF1A${s.nextAction}`);
+      if (Array.isArray(s.deadEnds) && s.deadEnds.length > 0) {
+        lines.push(`- **\u521A\u6392\u9664\u7684\u6B7B\u8DEF\uFF08\u522B\u91CD\u8E29\uFF09**\uFF1A${s.deadEnds.join("\uFF1B")}`);
+      }
+      if (Array.isArray(s.tempRules) && s.tempRules.length > 0) {
+        lines.push(`- **\u672C\u8F6E\u4E34\u65F6\u7EA6\u675F**\uFF1A${s.tempRules.join("\uFF1B")}`);
+      }
+    }
+  }
+  const md = `${lines.join("\n")}
+`;
+  ensureDir(memBase);
+  const abs = path21.join(memBase, V5_STATE_MD_REL);
+  const wr = writeFileAtomic2(abs, md);
+  return { ok: wr.ok === true, relPath: V5_STATE_MD_REL, text: md, overview, sessions };
+}
+function renderV5StateInjectionBlock(projectRoot, memBase, info, currentSid) {
+  const res = refreshV5StateFile(projectRoot, memBase, info);
+  if (res.ok !== true || typeof res.text !== "string") return "";
+  const clip2 = (s, n) => s.length > n ? `${s.slice(0, n - 1)}\u2026` : s;
+  const sessions = [...res.sessions].sort((a, b) => Number(b.sessionId === currentSid) - Number(a.sessionId === currentSid));
+  const hot = sessions.map((s) => {
+    const own = s.sessionId === currentSid;
+    const fields = [`- ${own ? "\u5F53\u524D\u4F1A\u8BDD" : "\u4EA4\u63A5\u53C2\u8003"} \`${sessionLabel(s.sessionId, sessions)}\``];
+    if (s.cursor) fields.push(`\u6E38\u6807\uFF1A${s.cursor}`);
+    if (s.nextAction) fields.push(`\u4E0B\u4E00\u6B65\uFF1A${s.nextAction}`);
+    if (s.deadEnds?.length && Array.isArray(s.deadEnds)) fields.push(`\u6B7B\u8DEF\uFF1A${s.deadEnds.join("\uFF1B")}`);
+    if (own && Array.isArray(s.tempRules) && s.tempRules.length) fields.push(`\u672C\u8F6E\u4E34\u65F6\u7EA6\u675F\uFF1A${s.tempRules.join("\uFF1B")}`);
+    return clip2(fields.join(" \xB7 ").replace(/[\r\n]+/g, " "), own ? 340 : 160);
+  });
+  const title = "\n\n### \u6B64\u523B\u72B6\u6001\u951A\u70B9\n";
+  const tail = hot.length ? `
+## \u4E8C\u3001\u6700\u8FD1\u4F1A\u8BDD\u70ED\u73B0\u573A
+${hot.join("\n")}` : "";
+  return title + clip2(res.overview, 1200 - title.length - tail.length) + tail;
+}
+
+// packages/core/src/v5-bridge.js
+var fail = (error) => ({ ok: false, error });
+var serial = (root, fn) => withFileLock(`v5-${shaHex(resolveRealSafe(root))}`, fn, { staleMs: 12e4 });
+function v5Context(projectRoot) {
+  if (!projectRoot) return null;
+  const manifest = readManifest(projectRoot);
+  if (!manifest?.memoryRoot) return null;
+  const paths = resolveProjectPaths(projectRoot, manifest);
+  const memBase = paths.memoryRoot;
+  if (resolveRealSafe(memBase) === paths.projectRoot || !isUnderReal(paths.projectRoot, memBase)) return null;
+  for (const name of ["STATE.md", "_v5-state-sessions.json", "_v5-work-meter.json", "_v5-upgrade-progress.json"]) {
+    const check = refuseMemoryRoleCollision(memBase, manifest, "v5-sidecar", path22.join(memBase, name), { writing: true });
+    if (!check.ok) return null;
+  }
+  const active = readCoreDocument(projectRoot);
+  return { memBase, info: {
+    manifest,
+    projectRoot: paths.projectRoot,
+    activeText: active.content,
+    activeRel: manifest.active,
+    activeEtag: active.etag,
+    relocated: active.relocated,
+    logRel: manifest.logDir,
+    decisionsDir: manifest.decisionsDir,
+    goalsDir: manifest.goalsDir,
+    lessonsDir: manifest.lessonsDir
+  } };
+}
+function saveV5HotState(projectRoot, sessionId, hotState, platform) {
+  if (!hotState) return;
+  try {
+    return serial(projectRoot, () => {
+      const ctx = v5Context(projectRoot);
+      if (!ctx) return fail("\u8BF7\u5148\u542F\u7528\u9694\u79BB\u8BB0\u5FC6\u76EE\u5F55\u3002");
+      return updateV5SessionHotState(projectRoot, ctx.memBase, ctx.info, normalizeSessionKey(sessionId, platform), hotState);
+    });
+  } catch (e) {
+    return fail(e.message);
+  }
+}
+function archive(root, a, sid, { memBase, info }) {
+  const { body, register } = splitChangeRegister(info.activeText);
+  const revision = info.manifest.revision ?? 1;
+  if (a.plan) {
+    const blocks = extractV5ActiveBlocks(body).filter((b) => !b.isPointerSection && !b.isChangeRegister).map(({ id, heading, key, lines, isPinned, isDone }) => ({ id, heading, key, lines, isPinned, isDone }));
+    const meter = readV5WorkMeter(memBase);
+    return { ok: true, revision, blocks, cooling: meter.ok === false ? meter : evaluateV5CoolingCandidates(body, meter, a) };
+  }
+  if (info.relocated || a.ifRevision !== revision) return { ...fail("\u8BF7\u91CD\u65B0\u83B7\u53D6 plan\uFF0C\u4F20\u5165\u5F53\u524D ifRevision \u5E76\u786E\u8BA4\u53F0\u8D26\u672A\u79FB\u52A8\u3002"), conflict: true, revision };
+  const plan = buildV5BlockArchivePlan(body, a.blocks, { ...a, archiveRelHint: info.manifest.archiveDir || "_ledger-archive/" });
+  if (!plan.ok) return { ...plan, error: plan.reason };
+  const remainder = plan.newActive.trimEnd() || "# \u9879\u76EE\u53F0\u8D26";
+  const result = archiveActiveEntries(root, {
+    entriesText: plan.entries,
+    remainingActiveText: `${remainder}
+
+${register}`,
+    reason: String(a.label || plan.tierLabel).replace(/[\r\n]/g, " "),
+    ifMatch: info.activeEtag,
+    conversationId: sid
+  });
+  return { ...result, tier: plan.tier, selected: plan.selected, revision: result.activeResult?.revision ?? revision };
+}
+function bump(root, sid, action, result, upgrade = false) {
+  const manifest = readManifest(root);
+  if (upgrade) manifest.protocolVersion = V5_PROTOCOL_VERSION;
+  manifest.revision = (Number(manifest.revision) || 1) + 1;
+  manifest.lastWriterConversationId = sid;
+  const next = writeManifest(root, manifest);
+  appendActivityLog(root, "L0", { conversationId: sid, action, key: result.key, revision: next.revision });
+  return {
+    ...result,
+    revision: next.revision,
+    protocolVersion: next.protocolVersion,
+    ...next._lastMirrorError ? { mirrorError: next._lastMirrorError } : {}
+  };
+}
+function migrate(root, a, sid, { memBase, info }) {
+  if (!info.decisionsDir && !info.goalsDir && !info.lessonsDir) return fail("\u8BF7\u5148\u542F\u7528\u5361\u7247\u76EE\u5F55\u3002");
+  const result = a.op === "v5" ? nextV5UpgradeBatch(memBase, info, { batchSize: a.batchSize }) : a.op === "v5_commit" ? commitV5UpgradeBatch(root, memBase, info, a.updates) : rebindV5ProjectCards(root, memBase, info, a);
+  const upgrade = result.ok && (result.allCompleted || result.done) && Number(info.manifest.protocolVersion || 0) < 5;
+  if (result.appliedCount || result.reboundCount || upgrade) return bump(root, sid, `ledger_migrate/${a.op}`, result, upgrade);
+  return result;
+}
+function lessons(root, a, sid) {
+  const op = a.op || "list";
+  const id = a.id || a.key;
+  if (op === "list") {
+    const cards = listCards(root, "lessons", { includeRetired: a.includeRetired === true }).filter((c) => (!a.type || a.type === (c.key.startsWith("E") ? "\u7ECF\u9A8C" : "\u6559\u8BAD")) && (!a.kind || c.fields?.["\u5206\u7C7B"] === a.kind));
+    return { ok: true, count: cards.length, cards };
+  }
+  if (id && !/^[EL]\d+$/.test(id)) return fail("\u7ECF\u9A8C/\u6559\u8BAD\u7F16\u53F7\u5FC5\u987B\u662F E \u6216 L \u52A0\u6570\u5B57\u3002");
+  const old = id && readCard(root, "lessons", id);
+  if (op === "read") return old ? { ok: true, card: old } : fail("\u8BF7\u6307\u5B9A\u5B58\u5728\u7684\u7ECF\u9A8C\u6216\u6559\u8BAD\u5361\u7247\u3002");
+  if (!["write", "add", "revise", "supersede", "retire", "rm"].includes(op)) return fail("\u672A\u77E5\u64CD\u4F5C\u3002");
+  if (op !== "write" && op !== "add" && !old) return fail("\u8BF7\u6307\u5B9A\u9700\u8981\u4FEE\u8BA2\u3001\u66FF\u4EE3\u6216\u9000\u5F79\u7684\u65E7\u5361\u3002");
+  if (op === "add" && old) return fail("\u7F16\u53F7\u5DF2\u5B58\u5728\uFF0C\u8BF7\u7528 revise\u3002");
+  if (old && a.ifMatch && old.etag !== a.ifMatch) return { ...fail("\u5361\u7247\u5DF2\u53D8\u66F4\u3002"), conflict: true };
+  const type = a.type || (id ? id.startsWith("E") ? "\u7ECF\u9A8C" : "\u6559\u8BAD" : a.category || "\u6559\u8BAD");
+  const prefix = type === "\u7ECF\u9A8C" ? "E" : "L";
+  if (id && !id.startsWith(prefix)) return fail("\u5361\u7247\u7C7B\u578B\u4E0E\u7F16\u53F7\u4E0D\u7B26\u3002");
+  const replacing = op === "supersede";
+  const retiring = op === "retire" || op === "rm";
+  const create = replacing || !old;
+  const key = replacing || !id ? nextCardKey(root, "lessons", type) : id;
+  const fields = { \u7C7B\u578B: type };
+  for (const [k, val] of Object.entries({
+    \u5206\u7C7B: a.kind,
+    \u73B0\u8C61: a.symptom,
+    \u6839\u56E0: a.cause,
+    \u51FA\u5904: a.source,
+    \u6B63\u89E3: a.fix,
+    \u9002\u7528\u8303\u56F4: a.scope,
+    \u76F8\u5173\u6587\u4EF6: a.files?.join("\n")
+  })) if (val !== void 0) fields[k] = val;
+  const evidence = type === "\u7ECF\u9A8C" ? "\u51FA\u5904" : "\u6839\u56E0";
+  if (a.sourceOrRootCause) fields[evidence] = a.sourceOrRootCause;
+  if (create && (!a.title?.trim() || !fields[evidence]?.trim())) return fail(`\u8BF7\u63D0\u4F9B\u6807\u9898\u4E0E${evidence}\u3002`);
+  const v5 = {
+    status: retiring ? "deprecated" : a.status || !create && old.v5?.isV5 && old.v5.status || "active",
+    customLabel: a.customLabel,
+    scope: a.scope ? [a.scope] : void 0,
+    triggers: a.triggers,
+    files: a.files,
+    supersedes: replacing ? [.../* @__PURE__ */ new Set([id, ...a.supersedes || []])] : a.supersedes,
+    summary: a.summary,
+    rationale: a.reason
+  };
+  const payload = {
+    v5,
+    preview: a.preview,
+    conversationId: sid,
+    ifMatch: create ? void 0 : old.etag,
+    reason: a.reason || (retiring ? "\u9000\u5F79\uFF0C\u539F\u6587\u4FDD\u7559\u4F9B\u56DE\u67E5" : op === "revise" ? "\u4FEE\u8BA2" : void 0)
+  };
+  if (!retiring) Object.assign(payload, { fields, title: a.title || old?.title, body: a.body ?? (create ? "" : old.body) });
+  const res = writeCard(root, "lessons", key, payload);
+  return { ...res, id: key };
+}
+function decision(root, a, sid) {
+  const content = a.content ?? a.body;
+  const heading = content?.match(/^##\s+(D\d+)\s*[·:：-]\s*([^\n]+)/);
+  const key = a.entry || heading?.[1] || nextCardKey(root, "decisions");
+  if (!/^D\d+$/.test(key) || heading && heading[1] !== key) return fail("\u51B3\u7B56\u6807\u9898\u4E0E\u7F16\u53F7\u4E0D\u7B26\u3002");
+  const old = readCard(root, "decisions", key);
+  if (old && (!a.entry || !a.ifMatch)) return { ...fail("\u51B3\u7B56\u5DF2\u5B58\u5728\uFF0C\u8BF7\u663E\u5F0F\u63D0\u4F9B entry \u548C\u6700\u65B0 ifMatch\u3002"), conflict: true };
+  if (!old && a.ifMatch) return { ...fail("\u539F\u5361\u5DF2\u4E0D\u5B58\u5728\u3002"), conflict: true };
+  if (!content?.trim() && !a.title && !a.fields && !old) return fail("\u51B3\u7B56\u5185\u5BB9\u4E0D\u80FD\u4E3A\u7A7A\u3002");
+  const payload = {
+    title: a.title || heading?.[2] || a.v5?.title || old?.title || key,
+    v5: a.v5 || (old ? void 0 : { status: "active" }),
+    ifMatch: a.ifMatch,
+    preview: a.preview,
+    conversationId: sid
+  };
+  if (heading && !a.fields) payload.content = content;
+  else if (content || a.fields || a.title) Object.assign(payload, { fields: a.fields || {}, body: content ?? old?.body });
+  return writeCard(root, "decisions", key, payload);
+}
+function runV5Tool(name, args = {}, { projectRoot, sessionId, platform } = {}) {
+  const handler = name === "ledger_archive" && (args.plan || args.blocks !== void 0) ? archive : name === "ledger_migrate" && ["v5", "v5_commit", "rebind_project"].includes(args.op) ? migrate : name === "ledger_lessons" ? lessons : name === "ledger_write" && args.target === "decisions" ? decision : null;
+  if (!handler) return void 0;
+  const sid = normalizeSessionKey(sessionId || args.conversationId, platform);
+  try {
+    return withProjectWriter(projectRoot, () => {
+      const ctx = handler === migrate || handler === archive ? v5Context(projectRoot) : null;
+      if (!ctx && (handler === migrate || handler === archive)) return fail("\u8BF7\u5148\u542F\u7528\u9694\u79BB\u8BB0\u5FC6\u76EE\u5F55\uFF0C\u6392\u9664 V5 \u72B6\u6001\u6587\u4EF6\u8DEF\u5F84\u51B2\u7A81\u3002");
+      const res = handler(projectRoot, args, sid, ctx);
+      if (!res.ok) return { ...res, error: res.error || res.reason || "\u64CD\u4F5C\u5931\u8D25" };
+      if ((handler === decision || handler === lessons) && res.key && !res.preview) return bump(projectRoot, sid, name, res);
+      return res;
+    });
+  } catch (e) {
+    return fail(e.message);
+  }
+}
+
+// packages/core/src/v5-recall.js
+import fs21 from "node:fs";
+import path23 from "node:path";
+
+// packages/core/src/v5-tokens.js
+function tokenize(text) {
+  const out = [];
+  const s = String(text ?? "").toLowerCase();
+  for (const m of s.matchAll(/[a-z0-9_][a-z0-9_.$-]{1,}/g)) {
+    if (m[0].length >= 2) out.push(m[0]);
+  }
+  for (const seg of s.matchAll(/[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+/g)) {
+    const cs = [...seg[0]];
+    if (cs.length === 1) out.push(cs[0]);
+    for (let i = 0; i + 1 < cs.length; i += 1) out.push(cs[i] + cs[i + 1]);
+  }
+  return out;
+}
+function anchorsOf(text) {
+  const s = String(text ?? "");
+  const set = /* @__PURE__ */ new Set();
+  for (const m of s.matchAll(/\bD\d{1,3}\b/g)) set.add(m[0].toLowerCase());
+  for (const m of s.matchAll(/[A-Za-z_][A-Za-z0-9_.$-]{2,}/g)) set.add(m[0].toLowerCase());
+  for (const m of s.matchAll(/\d+(?:\.\d+)?\s*(?:%|k|K|token|tok)(?![a-z])/g)) {
+    set.add(m[0].replace(/\s+/g, "").toLowerCase());
+    const n = m[0].match(/^(\d+(?:\.\d+)?)/);
+    if (n) set.add(`${n[1]}%`);
+  }
+  return [...set].filter((x) => x.length >= 2 && x.length <= 64);
+}
+
+// packages/core/src/v5-recall.js
+var V5_RECALL_MAX_DECISIONS = 3;
+var V5_RECALL_MAX_LESSONS = 2;
+var V5_MAX_CARDS_PER_AREA = 600;
+var _v5ZhSegmenter;
+function v5SegmentWords(text) {
+  const out = new Set(tokenize(text));
+  try {
+    if (_v5ZhSegmenter === void 0 && typeof Intl !== "undefined" && typeof Intl.Segmenter === "function") {
+      _v5ZhSegmenter = new Intl.Segmenter("zh-CN", { granularity: "word" });
+    }
+    if (_v5ZhSegmenter) {
+      for (const seg of _v5ZhSegmenter.segment(String(text ?? ""))) {
+        if (!seg.isWordLike) continue;
+        const w = seg.segment.trim().toLowerCase();
+        if (w.length >= 2) out.add(w);
+      }
+    }
+  } catch {
+  }
+  return out;
+}
+function scanV5CardsForRecall(memBase, info) {
+  const cards = [];
+  if (typeof memBase !== "string" || memBase === "") return cards;
+  const areas = [
+    { kind: "decisions", dirRel: info?.decisionsDir },
+    { kind: "lessons", dirRel: info?.lessonsDir },
+    { kind: "goals", dirRel: info?.goalsDir }
+  ];
+  for (const a of areas) {
+    if (typeof a.dirRel !== "string" || a.dirRel === "") continue;
+    const dirAbs = path23.resolve(memBase, a.dirRel);
+    if (!isUnderReal2(memBase, dirAbs).ok || !fs21.existsSync(dirAbs)) continue;
+    let names = [];
+    try {
+      names = fs21.readdirSync(dirAbs).filter((f) => f.endsWith(".md") && !/^(?:INDEX|README|SECURITY)\.md$/i.test(f)).sort().slice(-V5_MAX_CARDS_PER_AREA);
+    } catch {
+      continue;
+    }
+    for (const fileName of names) {
+      const abs = path23.join(dirAbs, fileName);
+      if (!isUnderReal2(memBase, abs).ok) continue;
+      const raw = readLocalCard(abs, info, a.kind);
+      if (raw === void 0) continue;
+      const key = fileName.replace(/\.md$/i, "");
+      const header = parseV5Header(raw);
+      cards.push({
+        kind: a.kind,
+        key,
+        relPath: toGitRel(memBase, abs),
+        header,
+        headSnippet: raw.slice(0, 2400)
+      });
+    }
+  }
+  return cards;
+}
+function v5ResolveRedirect(card, byKey) {
+  let cur = card;
+  const seen = /* @__PURE__ */ new Set([cur.key]);
+  for (let hop = 0; hop < 5; hop++) {
+    if (cur.header.status !== "superseded" || !cur.header.replacedBy) break;
+    const nextKey = cur.header.replacedBy;
+    if (seen.has(nextKey)) break;
+    const target = byKey.get(nextKey);
+    if (!target) break;
+    seen.add(nextKey);
+    cur = target;
+  }
+  return cur;
+}
+function renderV5MemoryMap2(memBase, info, opts = {}) {
+  const cards = scanV5CardsForRecall(memBase, info);
+  if (cards.length === 0) return "";
+  const activeRegular = [];
+  const warnings = [];
+  const retiredCounts = { done: 0, superseded: 0, deferred: 0, deprecated: 0 };
+  const scopeStats = /* @__PURE__ */ new Map();
+  for (const c of cards) {
+    const st = c.header.status;
+    const spec = v5StatusSpecOf(st);
+    if (st === "done" || st === "superseded" || st === "deferred" || st === "deprecated") {
+      retiredCounts[st]++;
+    }
+    if (spec.inWarningPool) {
+      warnings.push(c);
+    } else if (spec.inRegularMap) {
+      activeRegular.push(c);
+    }
+    if (st !== "superseded" && st !== "deprecated") {
+      const scopes = c.header.scope.length > 0 ? c.header.scope : [c.kind === "lessons" ? "\u7ECF\u9A8C\u4E0E\u6559\u8BAD" : c.kind === "goals" ? "\u76EE\u6807\u6811" : "\u672A\u5F52\u7C7B\u4E13\u9898"];
+      for (const sc of scopes) {
+        const prev = scopeStats.get(sc) ?? { active: 0, done: 0, warning: 0 };
+        if (spec.inWarningPool) prev.warning++;
+        else if (st === "done" || st === "deferred") prev.done++;
+        else prev.active++;
+        scopeStats.set(sc, prev);
+      }
+    }
+  }
+  activeRegular.sort((a, b) => {
+    const wa = v5StatusSpecOf(a.header.status).weightMultiplier;
+    const wb = v5StatusSpecOf(b.header.status).weightMultiplier;
+    if (wb !== wa) return wb - wa;
+    const da = a.header.updated || a.header.created || "";
+    const db = b.header.updated || b.header.created || "";
+    if (db !== da) return db.localeCompare(da);
+    return b.key.localeCompare(a.key);
+  });
+  const topK = Number.isFinite(opts.limit) && opts.limit > 0 ? opts.limit : 6;
+  const lines = [
+    "### \u8BB0\u5FC6\u5730\u56FE 2.0\uFF0811 \u6001\u786C\u8FC7\u6EE4 \xB7 \u53BB\u6C34\u5206\u5E72\u8D27\u7248\uFF09",
+    `> \u5171\u626B ${cards.length} \u5F20\u5361\uFF1A\u73B0\u884C\u6D3B\u8DC3 ${activeRegular.length} \xB7 \u8D1F\u5411\u9632\u91CD\u8E29 ${warnings.length} \xB7 \u5386\u53F2\u7EC8\u7ED3\uFF08\u5B8C\u6210 ${retiredCounts.done} / \u5DF2\u66FF\u4EE3 ${retiredCounts.superseded} / \u6401\u7F6E ${retiredCounts.deferred} / \u5E9F\u5F03 ${retiredCounts.deprecated}\uFF0C\u5DF2\u81EA\u52A8\u9000\u51FA\u5E38\u89C4\u699C\uFF09`
+  ];
+  const topScopes = [...scopeStats.entries()].sort((a, b) => b[1].active + b[1].warning - (a[1].active + a[1].warning)).slice(0, 10);
+  if (topScopes.length > 0) {
+    lines.push(
+      `- **\u4E13\u9898\u5206\u5E03**\uFF1A${topScopes.map(([k, v]) => `${k}(\u6D3B${v.active}${v.warning ? `/\u8B66${v.warning}` : ""}${v.done ? `/\u5B8C${v.done}` : ""})`).join(" \xB7 ")}`
+    );
+  }
+  const featured = activeRegular.slice(0, topK);
+  for (const c of featured) {
+    lines.push(renderV5MicroCapsule(c.key, c.header, { maxLen: 68 }));
+  }
+  return `
+
+${lines.join("\n")}`;
+}
+function runV5DynamicRecall(memBase, info, signal = {}) {
+  const userText = String(signal.userText ?? "").trim();
+  const recentFiles = Array.isArray(signal.recentFiles) ? signal.recentFiles.filter(Boolean) : [];
+  const recentErrors = Array.isArray(signal.recentErrors) ? signal.recentErrors.filter(Boolean) : [];
+  const taskHint = String(signal.taskHint ?? "").trim();
+  if (userText === "" && recentFiles.length === 0 && recentErrors.length === 0 && taskHint === "") {
+    return void 0;
+  }
+  const cards = scanV5CardsForRecall(memBase, info);
+  if (cards.length === 0) return void 0;
+  const byKey = new Map(cards.map((c) => [c.key, c]));
+  const combinedQuery = [userText, taskHint, ...recentErrors.slice(0, 2)].filter(Boolean).join("\n");
+  const queryLower = combinedQuery.toLowerCase();
+  const queryPaths = queryLower.replace(/\\/g, "/");
+  const explicitKeys = new Set(queryLower.match(/\b[delg]\d+\b/g) ?? []);
+  const queryWords = v5SegmentWords(combinedQuery);
+  const queryAnchors = new Set(anchorsOf(combinedQuery));
+  const normRecentFiles = recentFiles.map((f) => String(f).replace(/\\/g, "/").toLowerCase());
+  const alreadyPushed = signal.alreadyPushed instanceof Set ? signal.alreadyPushed : /* @__PURE__ */ new Set();
+  const triggerDocFreq = /* @__PURE__ */ new Map();
+  for (const c of cards) {
+    for (const tr of c.header.triggers) {
+      const k = tr.toLowerCase();
+      triggerDocFreq.set(k, (triggerDocFreq.get(k) ?? 0) + 1);
+    }
+  }
+  const maxTriggerDf = Math.max(3, Math.ceil(cards.length * 0.2));
+  const scoredDecisions = [];
+  const scoredLessons = [];
+  for (const rawCard of cards) {
+    const st = rawCard.header.status;
+    if (st === "deprecated") continue;
+    const targetCard = st === "superseded" ? v5ResolveRedirect(rawCard, byKey) : rawCard;
+    if (targetCard.header.status === "deprecated" || targetCard.header.status === "superseded") continue;
+    if (alreadyPushed.has(targetCard.key)) continue;
+    let score = 0;
+    const reasons = [];
+    for (const cf of rawCard.header.files) {
+      const cfl = cf.replace(/\\/g, "/").toLowerCase();
+      const base = path23.basename(cfl);
+      if (normRecentFiles.some(
+        (rf) => rf === cfl || rf.endsWith(`/${cfl}`)
+      )) {
+        score += 12;
+        reasons.push(`\u6587\u4EF6 ${path23.basename(cf)}`);
+        break;
+      }
+      if (base.length >= 5 && (queryPaths.includes(cfl) || queryAnchors.has(base) && !queryPaths.includes(`/${base}`))) {
+        score += 7;
+        reasons.push(`\u63D0\u53CA ${path23.basename(cf)}`);
+        break;
+      }
+    }
+    for (const tr of rawCard.header.triggers) {
+      const tl = tr.toLowerCase();
+      if (tl.length < 2) continue;
+      if (queryLower.includes(tl)) {
+        const df = triggerDocFreq.get(tl) ?? 1;
+        const w = df > maxTriggerDf ? 2 : 9;
+        score += w;
+        reasons.push(`\u62CC\u96F7\u300C${tr}\u300D`);
+        if (reasons.length >= 2) break;
+      }
+    }
+    if (explicitKeys.has(rawCard.key.toLowerCase())) {
+      score += 16;
+      reasons.unshift(`\u5361\u53F7 ${rawCard.key}`);
+    }
+    const body = rawCard.headSnippet.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "").replace(/^>\s*\*\*(?:V5抬头|范围与触发|替代关系)\*\*.*$/gm, "");
+    const cardAnchors = anchorsOf(`${rawCard.header.title} ${rawCard.header.summary} ${body.slice(0, 800)}`);
+    let anchorHits = 0;
+    for (const a of cardAnchors) {
+      if (queryAnchors.has(a)) {
+        anchorHits++;
+        if (reasons.length < 2) reasons.push(`\u951A\u70B9 ${a}`);
+      }
+    }
+    if (anchorHits > 0) score += Math.min(14, anchorHits * 6);
+    const cardText = `${rawCard.header.title} ${rawCard.header.scope.join(" ")} ${rawCard.header.summary} ${rawCard.header.rationale}`;
+    const cardWords = v5SegmentWords(cardText);
+    let wordOverlap = 0;
+    for (const w of queryWords) {
+      if (cardWords.has(w)) wordOverlap++;
+    }
+    if (wordOverlap >= 2) {
+      score += Math.min(10, wordOverlap * 2.2);
+      if (reasons.length === 0) reasons.push(`\u8BCD\u6CD5\u91CD\u53E0\xD7${wordOverlap}`);
+    }
+    const spec = v5StatusSpecOf(targetCard.header.status);
+    if (spec.inWarningPool) {
+      score *= 1.25;
+    } else if (targetCard.header.status === "done" || targetCard.header.status === "deferred") {
+      score *= 0.65;
+    } else if (targetCard.header.legacy) {
+      score *= 0.85;
+    } else {
+      score *= Math.max(0.85, spec.weightMultiplier);
+    }
+    const minScore = targetCard.kind === "lessons" ? 7.5 : 8.5;
+    if (score < minScore) continue;
+    const item = {
+      card: targetCard,
+      score,
+      why: reasons.slice(0, 2).join(" + ") || "\u4E3B\u9898\u5339\u914D",
+      redirectedFrom: targetCard.key !== rawCard.key ? rawCard.key : void 0
+    };
+    if (targetCard.kind === "lessons") scoredLessons.push(item);
+    else scoredDecisions.push(item);
+  }
+  const dedupTop = (arr, limit) => {
+    const best = /* @__PURE__ */ new Map();
+    for (const it of arr) {
+      const prev = best.get(it.card.key);
+      if (!prev || it.score > prev.score) best.set(it.card.key, it);
+    }
+    return [...best.values()].sort((a, b) => b.score - a.score || a.card.key.localeCompare(b.card.key)).slice(0, limit);
+  };
+  const quota = (n, cap) => Number.isFinite(n) ? Math.max(0, Math.min(Math.floor(n), cap)) : cap;
+  const maxDec = quota(signal.maxDecisions, V5_RECALL_MAX_DECISIONS);
+  const maxLes = quota(signal.maxLessons, V5_RECALL_MAX_LESSONS);
+  const topDecisions = dedupTop(scoredDecisions, maxDec);
+  const topLessons = dedupTop(scoredLessons, maxLes);
+  if (topDecisions.length === 0 && topLessons.length === 0) return void 0;
+  const lines = ["\n\n> \u{1F3AF} **V5 \u52A8\u6001\u8BB0\u5FC6\u5524\u9192\uFF08\u96F6 AI \xB7 \u4EC5\u547D\u4E2D\u63A8\u9001\uFF0C\u514D\u91CD\u590D\u67E5\u76D8\uFF09**"];
+  if (topDecisions.length > 0) {
+    for (const it of topDecisions) {
+      const redirNote = it.redirectedFrom ? `\u7531\u65E7\u5361 ${it.redirectedFrom} \u81EA\u52A8\u91CD\u5B9A\u5411 \xB7 ` : "";
+      lines.push(renderV5MicroCapsule(it.card.key, it.card.header, { maxLen: 74, why: `${redirNote}${it.why}` }));
+    }
+  }
+  if (topLessons.length > 0) {
+    for (const it of topLessons) {
+      const redirNote = it.redirectedFrom ? `\u7531\u65E7\u5361 ${it.redirectedFrom} \u91CD\u5B9A\u5411 \xB7 ` : "";
+      lines.push(renderV5MicroCapsule(it.card.key, it.card.header, { maxLen: 74, why: `${redirNote}${it.why}` }));
+    }
+  }
+  return {
+    text: lines.join("\n"),
+    pushedKeys: [...topDecisions.map((x) => x.card.key), ...topLessons.map((x) => x.card.key)],
+    decisions: topDecisions.map((x) => ({ key: x.card.key, score: Number(x.score.toFixed(1)), why: x.why })),
+    lessons: topLessons.map((x) => ({ key: x.card.key, score: Number(x.score.toFixed(1)), why: x.why }))
+  };
+}
+
 // packages/core/src/injection.js
 function sessionStatePath(conversationId) {
   const safeId = String(conversationId || "default").replace(/[^a-zA-Z0-9_-]/g, "_");
-  return path18.join(getPluginDataDir(), `session-state-${safeId}.json`);
+  return path24.join(getPluginDataDir(), `session-state-${safeId}.json`);
 }
 function blockHistoryPath(projectRoot) {
   const safe = fnv1a(String(projectRoot || "default"));
-  return path18.join(getPluginDataDir(), `block-history-${safe}.json`);
+  return path24.join(getPluginDataDir(), `block-history-${safe}.json`);
 }
 function loadSessionState(conversationId) {
   return readJsonSafe(sessionStatePath(conversationId), {
@@ -6724,11 +9292,14 @@ function markFileModified(conversationId, filePath) {
   if (!conversationId) return;
   const st = loadSessionState(conversationId);
   st.fileModifiedAt = Date.now();
+  st.owedReminderAt = null;
   if (filePath && !st.touchedFilesThisTurn.includes(filePath)) {
     st.touchedFilesThisTurn.push(filePath);
     if (st.touchedFilesThisTurn.length > 50) st.touchedFilesThisTurn = st.touchedFilesThisTurn.slice(-50);
   }
   st.turnOwed = true;
+  st.needsLedgerWrite = true;
+  st.needsTriage = true;
   saveSessionState(conversationId, st);
   markCycleEvent(conversationId, "modify", st.fileModifiedAt);
 }
@@ -6738,14 +9309,19 @@ function markLedgerProgress(conversationId, { kind = "write", receipt = null } =
   const now = Date.now();
   if (kind === "write") {
     st.ledgerWrittenAt = now;
+    st.needsLedgerWrite = false;
+  }
+  if (kind === "write" || kind === "log") {
     markCycleEvent(conversationId, "flush", now);
   }
   if (kind === "triage") {
     st.triageDoneAt = now;
+    st.needsTriage = false;
     markCycleEvent(conversationId, "triage", now);
   }
-  if (st.ledgerWrittenAt >= st.fileModifiedAt) {
-    st.turnOwed = false;
+  if (kind === "write" || kind === "triage") {
+    st.turnOwed = Boolean((st.needsLedgerWrite ?? st.ledgerWrittenAt < st.fileModifiedAt) || st.needsTriage);
+    st.owedReminderAt = null;
   }
   if (receipt) {
     st.pendingReceipts.push(`${formatLocalTime(now, true)} ${receipt}`);
@@ -6755,7 +9331,7 @@ function markLedgerProgress(conversationId, { kind = "write", receipt = null } =
 }
 function splitMarkdownBlocks(rawText) {
   const clean = stripFingerprints(rawText || "");
-  const lines = clean.split(/\r?\n/).filter((l) => !isFingerprintLine(l));
+  const lines = clean.split(/\r?\n/).filter((l) => !isFingerprintLine2(l));
   const blocks = [];
   let current = { heading: "\u5934\u90E8\u603B\u7EB2", lines: [] };
   for (const line of lines) {
@@ -6853,7 +9429,7 @@ function renderActiveForInjection(activeContent, settings, anchoredFiles = [], {
   const blocks = splitMarkdownBlocks(activeContent);
   const mustScore = Number(settings.weightMustInject ?? 70);
   const doneCap = Number(settings.weightDoneCap ?? 25);
-  const anchorNames = (anchoredFiles || []).map((f) => path18.basename(String(f || "")).toLowerCase()).filter(Boolean);
+  const anchorNames = (anchoredFiles || []).map((f) => path24.basename(String(f || "")).toLowerCase()).filter(Boolean);
   const blockHistory = updateAndLoadBlockHistory(projectRoot, blocks, settings.blockHistoryMax || 30);
   const scored = blocks.map((b, idx) => scoreLedgerBlock(b, idx, { anchorNames, blockHistory, settings }));
   let mustBlocks;
@@ -6915,6 +9491,96 @@ function shouldUseTailFocus(settings, platform = null) {
   if (p === "dsh") return false;
   return true;
 }
+function optional(render, fallback = "") {
+  try {
+    return render();
+  } catch {
+    return fallback;
+  }
+}
+function clip(text, budget) {
+  if (!text || budget <= 0) return "";
+  if (text.length <= budget) return text;
+  return text.slice(0, budget - 1).replace(/[\uD800-\uDBFF]$/, "") + "\u2026";
+}
+function packSections(parts, budget) {
+  const entries = parts.filter(([text]) => text);
+  const available = Math.max(0, budget - Math.max(0, entries.length - 1) * 2);
+  const weight = entries.reduce((sum, [, w]) => sum + w, 0);
+  const sizes = entries.map(([text, w]) => Math.min(text.length, Math.floor(available * w / weight)));
+  let left = available - sizes.reduce((sum, n) => sum + n, 0);
+  return entries.map(([text], i) => {
+    const extra = Math.min(left, text.length - sizes[i]);
+    left -= extra;
+    return clip(text, sizes[i] + extra);
+  }).filter(Boolean).join("\n\n");
+}
+function renderMemoryViews(projectRoot, conversationId, status, settings, ctx) {
+  const { memBase, info } = ctx || {};
+  const map = ctx && settings.injectMemoryMap !== false ? optional(() => renderV5MemoryMap2(memBase, info, { limit: 6 }).trim()) : "";
+  const goals = settings.injectGoalsSummary !== false && status.counts.goals > 0 ? optional(() => `### \u76EE\u6807\u6811\u6458\u8981
+${renderGoalTree(projectRoot).markdown}`) : "";
+  const directory = settings.injectMemoryMap !== false ? optional(() => renderMemoryMap(projectRoot, status, settings)) : "";
+  return {
+    state: renderState(projectRoot, conversationId, ctx),
+    map: clip(map, 1400),
+    goals: clip(goals, 1200),
+    directory: clip(directory, 900)
+  };
+}
+function renderState(projectRoot, sid, ctx) {
+  if (!ctx) return "";
+  return optional(() => withFileLock(`v5-${shaHex(projectRoot)}`, () => {
+    let text = renderV5StateInjectionBlock(projectRoot, ctx.memBase, ctx.info, sid).trim().replace(/自动刷新于 [^）]+）/, "\u81EA\u52A8\u6C47\u603B\uFF09");
+    if (ctx.info.manifest.protocolDeclined || ctx.info.manifest.upgradeDeclined) {
+      text = text.replace(/（待补 V5 抬头[^\n]*?`）/, "");
+    }
+    return text;
+  }));
+}
+function sessionMemory(st, projectRoot, ctx) {
+  if (st.memoryProject && st.memoryProject !== projectRoot) {
+    st.lastInjectedHash = st.lastRevision = null;
+    st.touchedFilesThisTurn = [];
+    st.recentReadFiles = [];
+    st.needsLedgerWrite = st.needsTriage = false;
+    st.pendingReceipts = [];
+    st.turnOwed = false;
+    st.v5Pushed = [];
+    st.v5Signal = null;
+    st.v5HotHash = null;
+  }
+  st.memoryProject = projectRoot;
+  return ctx ? optional(() => fnv1a(JSON.stringify(readV5HotSessions(ctx.memBase))), null) : null;
+}
+function updateWorkMeter(ctx, st, pressure, platform) {
+  const total = pressure.cumulativeOutputTokens;
+  if (!ctx || platform !== "antigravity" || !Number.isSafeInteger(total) || total <= 0) return;
+  const delta = total - (st.v5TranscriptOutput || 0);
+  if (delta > 0) withFileLock(`v5-${shaHex(ctx.info.projectRoot)}`, () => {
+    if (recordV5WorkOutput(ctx.memBase, delta)?.ok !== false) st.v5TranscriptOutput = total;
+  });
+}
+function dynamicTail(ctx, st, userMessage, activeContent, revision) {
+  if (!ctx) return "";
+  const userText = typeof userMessage === "string" ? userMessage.trim().slice(0, 1200) : "";
+  const cap = loadCapsule(st.conversationId);
+  const recentFiles = [.../* @__PURE__ */ new Set([...st.recentReadFiles || [], ...st.touchedFilesThisTurn.slice().reverse(), ...cap.changedFiles.slice().reverse()])].slice(0, 10);
+  const recentErrors = cap.errors.slice(-2).reverse().map((e) => String(e.text || "").slice(0, 300));
+  if (!userText && !recentFiles.length && !recentErrors.length) return "";
+  const sig = fnv1a(JSON.stringify([userText, recentFiles, recentErrors, revision]));
+  if (sig === st.v5Signal) return "";
+  if (userText) optional(() => {
+    const headings = extractV5ActiveBlocks(activeContent).filter((b) => !b.isChangeRegister && v5TaskRelevanceOf(b.text, userText) >= 0.25).map((b) => b.heading);
+    if (headings.length) withFileLock(`v5-${shaHex(ctx.info.projectRoot)}`, () => touchV5BlockUsage(ctx.memBase, headings, "hit"));
+  });
+  const alreadyPushed = new Set(st.v5Pushed || []);
+  const result = runV5DynamicRecall(ctx.memBase, ctx.info, { userText, recentFiles, recentErrors, alreadyPushed });
+  st.v5Signal = sig;
+  if (!result) return "";
+  st.v5Pushed = [...alreadyPushed, ...result.pushedKeys].slice(-1800);
+  return clip(result.text.trim(), 1200);
+}
 function assemblePostCompactionContext({
   projectRoot,
   conversationId,
@@ -6932,7 +9598,7 @@ function assemblePostCompactionContext({
   extraZoneBSection = "",
   nowMs = Date.now()
 } = {}) {
-  const totalBudget = Math.max(2500, Number(budgetChars) || 14e3);
+  const totalBudget = Math.max(1, Math.floor(Number(budgetChars) || 14e3));
   const useTailFocus = shouldUseTailFocus(settings, platform);
   const tailReserveBudget = useTailFocus ? Math.floor(totalBudget * TAIL_BUDGET_RATIO) : Math.floor(totalBudget * 0.25);
   const cycle = loadCycleState(conversationId);
@@ -6944,17 +9610,14 @@ function assemblePostCompactionContext({
   const header = headerText || `\u3010\u9879\u76EE\u53F0\u8D26 \xB7 \u538B\u7F29\u540E\u9AD8\u4FDD\u771F\u91CD\u6CE8\uFF08rev ${revision} \xB7 \u9884\u7B97\u4E0A\u9650 ${totalBudget} \u5B57\u7B26\uFF09\u3011`;
   const fourQ = useTailFocus ? renderPostCompactionFourQuestions({ isSessionStart: false }) : "";
   const keepText = renderDualKeepSection(conversationId, nowMs);
-  const fixedMetaChars = header.length + fourQ.length + keepText.length + (extraZoneASection ? extraZoneASection.length : 0) + 40;
-  const tailFocusBudget = Math.max(1200, tailReserveBudget - fixedMetaChars);
-  const tailFocusText = useTailFocus ? renderTailFocusSection(tailFocus, { maxChars: tailFocusBudget }) : "";
-  const zoneAParts = [header, fourQ, extraZoneASection, tailFocusText, keepText].filter(Boolean);
-  let zoneAText = zoneAParts.join("\n\n");
-  if (useTailFocus && zoneAText.length > tailReserveBudget && tailFocusText.length > 900) {
-    const shrunkFocus = renderTailFocusSection(tailFocus, {
-      maxChars: Math.max(700, tailReserveBudget - fixedMetaChars)
-    });
-    zoneAText = [header, fourQ, extraZoneASection, shrunkFocus, keepText].filter(Boolean).join("\n\n");
-  }
+  const tailFocusText = useTailFocus ? renderTailFocusSection(tailFocus, { maxChars: Math.max(200, tailReserveBudget) }) : "";
+  const zoneAText = packSections([
+    [header, 12],
+    [extraZoneASection, 12],
+    [tailFocusText, 38],
+    [keepText, 24],
+    [fourQ, 14]
+  ], tailReserveBudget);
   const footerText = settings?.injectSettingsSnapshot ? `> \u2699\uFE0F \u5F53\u524D\u751F\u6548\u8BBE\u7F6E\uFF08\u4F18\u5148\u7EA7\uFF1A${settings.settingPrecedence}\uFF09\uFF1A\u884C\u6570\u4E0A\u9650 ${settings.maxActiveLines} \xB7 \u533A\u5757\u6CE8\u5165 ${settings.blockInjection ? "\u5F00" : "\u5173"} \xB7 \u8B66\u6212\u6C34\u4F4D ${Math.round((settings.highFidelityCompactRatio || 0.9) * 100)}% \xB7 Stop\u5F3A\u8FFD\u56DE ${settings.stopRecoveryGate ? "\u5F00" : "\u5173"}` : "";
   const l1LatestMs = getLatestActivityTimestampMs(projectRoot);
   const latestActivityMs = Math.max(tailFocus.latestActivityMs || 0, l1LatestMs || 0);
@@ -6962,48 +9625,32 @@ function assemblePostCompactionContext({
   const staleAlertSection = staleCheck.hasConflict ? `> \u26A0\uFE0F **\u53F0\u8D26\u9648\u65E7\u6A2A\u5E45\u51B2\u7A81\u544A\u8B66\uFF08\u53EA\u8BFB\u63D0\u9192\uFF0C\u4E25\u7981\u64C5\u6539\u6B63\u6587\uFF09**\uFF1A
 ${staleCheck.warnings.map((w) => `> - ${w.message}`).join("\n")}` : "";
   const recentWork = settings?.injectRecentWorkOnCompact ? renderRecentWorkSection(projectRoot, settings.recentWorkMaxItems) : "";
-  const reserveForFooter = footerText ? footerText.length + 4 : 0;
-  let remaining = Math.max(400, totalBudget - zoneAText.length - reserveForFooter);
-  const zoneBParts = [];
-  const pushBounded = (part) => {
-    if (!part) return;
-    if (part.length <= remaining) {
-      zoneBParts.push(part);
-      remaining -= part.length + 2;
-    } else if (remaining > 200) {
-      zoneBParts.push(part.slice(0, remaining - 32) + "\n\u2026\uFF08\u4F59\u90E8\u89C1\u5BF9\u5E94\u539F\u6587\uFF09");
-      remaining = 0;
-    }
-  };
-  pushBounded(staleAlertSection);
-  pushBounded(recentWork);
-  pushBounded(shadowedText);
-  if (extraZoneBSection) pushBounded(extraZoneBSection);
-  const capsuleMinHold = settings?.highFidelityCompact ? Math.min(1800, Math.floor(remaining * 0.35)) : 0;
-  const activeBudget = Math.max(600, remaining - capsuleMinHold);
-  if (activeContent && remaining > 300) {
-    const activeRendered = renderActiveForInjection(activeContent, settings, touchedFiles, {
-      projectRoot,
-      foldDoneOnCompaction: true,
-      maxCharsOverride: activeBudget
-    });
-    pushBounded(activeRendered.body);
-  }
-  if (settings?.highFidelityCompact && remaining > 250) {
-    const capsuleText = renderCapsuleText(
-      conversationId,
-      { ...settings, capsuleMaxChars: Math.min(settings.capsuleMaxChars || 4e3, remaining) },
-      { nowMs, cycleCutoffMs: cycle.lastCompactCycleAt || 0 }
-    );
-    pushBounded(capsuleText);
-  }
-  let merged = [zoneAText, ...zoneBParts, footerText].filter(Boolean).join("\n\n");
-  if (merged.length > totalBudget) {
-    const maxNoFooter = Math.max(600, totalBudget - reserveForFooter - 60);
-    const bodyWithoutFooter = [zoneAText, ...zoneBParts].filter(Boolean).join("\n\n");
-    const clippedBody = bodyWithoutFooter.slice(0, maxNoFooter) + "\n\n> \u2026\uFF08\u5DF2\u6309\u5F53\u524D\u7A97\u53E3\u9884\u7B97\u786C\u9876\u622A\u65AD\uFF1B\u672B\u5C3E 16% \u9EC4\u91D1\u7126\u70B9\u5DF2\u4FDD\u5E95\u4FDD\u7559\uFF0C\u5B8C\u6574\u7EC6\u8282\u8BF7\u7528 `ledger_read` \u6216 `ledger_recall`\uFF09";
-    merged = [clippedBody, footerText].filter(Boolean).join("\n\n");
-  }
+  const remaining = totalBudget - zoneAText.length - footerText.length - 4;
+  const ctx = optional(() => v5Context(projectRoot), null);
+  const views = optional(() => renderMemoryViews(projectRoot, conversationId, getProjectStatus(projectRoot), settings, ctx), {});
+  const active = activeContent && renderActiveForInjection(activeContent, settings, touchedFiles, {
+    projectRoot,
+    foldDoneOnCompaction: true,
+    maxCharsOverride: Math.max(1, remaining)
+  }).body;
+  const capsule = settings?.highFidelityCompact && optional(() => renderCapsuleText(
+    conversationId,
+    settings,
+    { nowMs, cycleCutoffMs: cycle.lastCompactCycleAt || 0 }
+  ));
+  const zoneBText = packSections([
+    [staleAlertSection, 5],
+    [views.state, 20],
+    [active, 24],
+    [capsule, 15],
+    [views.map, 13],
+    [views.goals, 8],
+    [shadowedText, 8],
+    [recentWork, 6],
+    [views.directory, 5],
+    [extraZoneBSection, 6]
+  ], remaining);
+  const merged = clip([zoneAText, zoneBText, footerText].filter(Boolean).join("\n\n"), totalBudget);
   return {
     text: merged,
     tailFocus,
@@ -7013,20 +9660,20 @@ ${staleCheck.warnings.map((w) => `> - ${w.message}`).join("\n")}` : "";
   };
 }
 function renderMemoryMap(projectRoot, status, settings) {
-  const exts = settings.enableExtensions && settings.injectExtensionSummary ? listExtensions(projectRoot).filter((e) => e.injectSummary || e.inject) : [];
+  const exts = settings.enableExtensions !== false ? optional(() => listExtensions(projectRoot), []) : [];
   const lines = [
     "### \u8BB0\u5FC6\u9762\u5730\u56FE\u4E0E\u9605\u8BFB\u987A\u5E8F",
-    `- **\u9879\u76EE**\uFF1A\`${path18.basename(projectRoot)}\`\uFF08V${status.protocolVersion} \xB7 rev ${status.revision} \xB7 \u6D3B\u8DC3\u53F0\u8D26 ${status.activeLines}/${status.maxActiveLines} \u884C\uFF09`,
+    `- **\u9879\u76EE**\uFF1A\`${path24.basename(projectRoot)}\`\uFF08V${status.protocolVersion} \xB7 rev ${status.revision} \xB7 \u6D3B\u8DC3\u53F0\u8D26 ${status.activeLines}/${status.maxActiveLines} \u884C\uFF09`,
     `- **\u5361\u7247\u5E93**\uFF1A\u51B3\u7B56\u5361 \`decisions/\`\uFF08${status.counts.decisions}\uFF09\xB7 \u76EE\u6807\u6811 \`goals/\`\uFF08${status.counts.goals}\uFF09\xB7 \u7ECF\u9A8C\u6559\u8BAD \`lessons/\`\uFF08${status.counts.lessons}\uFF09\xB7 \u4EA4\u63A5\u5355 \`_handoff/\`\uFF08${status.counts.handoffs}\uFF09`,
     `- **\u68C0\u7D22\u5165\u53E3**\uFF1A\u5148 \`ledger_search\` \u641C\u5168\u8BB0\u5FC6\u9762\uFF0C\u518D \`ledger_read\` \u8BFB\u539F\u6587\uFF1B\u56DE\u67E5\u88AB\u538B\u6389\u7684\u9010\u5B57\u5386\u53F2\u7528 \`ledger_recall\`\uFF08\u5148 \`mode:"index"\` \u518D \`mode:"events"\`\uFF09\u3002`
   ];
   if (exts.length > 0) {
-    lines.push(`- **\u5DF2\u6302\u8F7D\u6269\u5C55\u8BB0\u5FC6**\uFF1A${exts.map((e) => `\`${e.id}\`(${e.mode})`).join(" \xB7 ")}`);
+    lines.push(`- **\u5DF2\u6302\u8F7D\u6269\u5C55\u8BB0\u5FC6**\uFF08\`ledger_extension\` \u8BFB\u53D6\uFF09\uFF1A${exts.slice(0, 10).map((e) => `\`${e.id}\`(${e.mode}) ${clip(e.description, 60)}`).join(" \xB7 ")}`);
   }
   return lines.join("\n");
 }
-function buildSessionStartInjection({ conversationId, cwd, workspacePaths = [] }) {
-  const resolved = resolveProjectRoot({ cwd: cwd || workspacePaths[0], conversationId });
+function buildSessionStartInjection({ conversationId, cwd, workspacePaths = [], platform = null }) {
+  const resolved = resolveProjectRoot({ cwd: cwd || workspacePaths[0], conversationId, platform });
   const manifest = readManifest(resolved.projectRoot);
   if (!manifest) {
     const subs = discoverSubprojects(resolved.projectRoot);
@@ -7041,28 +9688,28 @@ function buildSessionStartInjection({ conversationId, cwd, workspacePaths = [] }
     return [
       "\u3010\u9879\u76EE\u53F0\u8D26 \xB7 \u5C1A\u672A\u521D\u59CB\u5316\u3011",
       `\u5F53\u524D\u76EE\u5F55 \`${resolved.projectRoot}\` \u5C1A\u672A\u5EFA\u7ACB\u9879\u76EE\u53F0\u8D26\u3002`,
-      "\u82E5\u4F7F\u7528\u8005\u51C6\u5907\u5728\u6B64\u957F\u671F\u63A8\u8FDB\u9879\u76EE\uFF0C\u8BF7\u5148\u5411\u4F7F\u7528\u8005\u786E\u8BA4\u662F\u5426\u8C03\u7528 `ledger_init` \u5EFA\u7ACB V3 \u53F0\u8D26\uFF08\u63D2\u4EF6\u4E0D\u4F1A\u64C5\u81EA\u521B\u5EFA\uFF09\uFF1B\u82E5\u4EC5\u4E3A\u4E00\u6B21\u6027\u6392\u67E5\uFF0C\u53EF\u7528 `ledger_note`\u3002"
+      "\u82E5\u4F7F\u7528\u8005\u51C6\u5907\u5728\u6B64\u957F\u671F\u63A8\u8FDB\u9879\u76EE\uFF0C\u8BF7\u5148\u5411\u4F7F\u7528\u8005\u786E\u8BA4\u662F\u5426\u8C03\u7528 `ledger_init` \u5EFA\u7ACB\u53F0\u8D26\uFF08\u63D2\u4EF6\u4E0D\u4F1A\u64C5\u81EA\u521B\u5EFA\uFF09\uFF1B\u82E5\u4EC5\u4E3A\u4E00\u6B21\u6027\u6392\u67E5\uFF0C\u53EF\u7528 `ledger_note`\u3002"
     ].join("\n");
   }
-  const status = getProjectStatus(resolved.projectRoot, conversationId);
-  const settings = resolveEffectiveSettings(manifest);
+  const status = getProjectStatus(resolved.projectRoot);
+  const settings = resolveEffectiveSettings(manifest, null, platform);
   const activeDoc = readCoreDocument(resolved.projectRoot, "active");
+  const ctx = optional(() => v5Context(resolved.projectRoot), null);
+  const st = loadSessionState(conversationId);
+  st.v5HotHash = sessionMemory(st, resolved.projectRoot, ctx);
+  const views = renderMemoryViews(resolved.projectRoot, conversationId, status, settings, ctx);
   const injectedActive = renderActiveForInjection(activeDoc.content, settings, [], { projectRoot: resolved.projectRoot });
   const sections = [
-    `\u3010\u9879\u76EE\u53F0\u8D26 \xB7 \u5F00\u5C40\u6CE8\u5165\uFF08${path18.basename(resolved.projectRoot)} \xB7 rev ${status.revision}\uFF09\u3011`,
-    injectedActive.body
+    `\u3010\u9879\u76EE\u53F0\u8D26 \xB7 \u5F00\u5C40\u6CE8\u5165\uFF08${path24.basename(resolved.projectRoot)} \xB7 rev ${status.revision}\uFF09\u3011`,
+    views.state,
+    injectedActive.body,
+    views.map,
+    views.goals,
+    views.directory
   ];
-  if (settings.injectMemoryMap) {
-    sections.push(renderMemoryMap(resolved.projectRoot, status, settings));
-  }
   if (settings.fileAnchor) {
-    const surfaceMap = renderSurfaceMap(resolved.projectRoot, { limit: 8 });
+    const surfaceMap = optional(() => renderSurfaceMap(resolved.projectRoot, { limit: 8 }));
     if (surfaceMap) sections.push(surfaceMap);
-  }
-  if (settings.injectGoalsSummary && status.counts.goals > 0) {
-    const gt = renderGoalTree(resolved.projectRoot);
-    sections.push(`### \u76EE\u6807\u6811\u6458\u8981
-${gt.markdown}`);
   }
   const handoff = getLatestHandoff(resolved.projectRoot);
   if (handoff) {
@@ -7104,11 +9751,10 @@ ${staleCheck.warnings.map((w) => `> - ${w.message}`).join("\n")}`
       `> \u2699\uFE0F \u5F53\u524D\u751F\u6548\u8BBE\u7F6E\uFF08\u4F18\u5148\u7EA7\uFF1A${settings.settingPrecedence}\uFF09\uFF1A\u884C\u6570\u4E0A\u9650 ${settings.maxActiveLines} \xB7 \u533A\u5757\u6CE8\u5165 ${settings.blockInjection ? `\u5F00\uFF08\u9608\u503C ${settings.weightMustInject}\uFF09` : "\u5173"} \xB7 \u8B66\u6212\u6C34\u4F4D ${Math.round((settings.highFidelityCompactRatio || 0.9) * 100)}% \xB7 \u5C3E\u7F6E\u56DE\u67E5 ${settings.epilogueHook ? "\u5F00" : "\u5173"} \xB7 Stop\u5F3A\u8FFD\u56DE ${settings.stopRecoveryGate ? "\u5F00" : "\u5173"}`
     );
   }
-  const fullText = sections.join("\n\n");
-  const st = loadSessionState(conversationId);
+  const fullText = packSections(sections.map((s, i) => [s, i === 2 ? 18 : 1]), Number(settings.maxReadChars || 32e3) + 8e3);
   st.lastInjectedHash = fnv1a(activeDoc.content);
   st.lastRevision = status.revision;
-  st.lastBroadcastSeq = getSettingsBroadcast().seq || 0;
+  st.lastBroadcastSeq = getSettingsBroadcast(platform).seq || 0;
   saveSessionState(conversationId, st);
   return fullText;
 }
@@ -7118,45 +9764,65 @@ function buildPreInvocationInjection({
   workspacePaths = [],
   transcriptPath = null,
   platform = null,
+  userMessage = "",
+  forcePostCompact = false,
   outMeta = null
 }) {
   const resolved = resolveProjectRoot({ cwd: cwd || workspacePaths[0], conversationId, platform });
   const manifest = readManifest(resolved.projectRoot);
   if (!manifest) return null;
-  const status = getProjectStatus(resolved.projectRoot, conversationId);
-  const settings = resolveEffectiveSettings(manifest);
+  const status = getProjectStatus(resolved.projectRoot);
+  const settings = resolveEffectiveSettings(manifest, null, platform);
   const st = loadSessionState(conversationId);
   const activeDoc = readCoreDocument(resolved.projectRoot, "active");
   const curHash = fnv1a(activeDoc.content);
+  const ctx = optional(() => v5Context(resolved.projectRoot), null);
+  const hotHash = sessionMemory(st, resolved.projectRoot, ctx);
+  const changed = st.lastInjectedHash !== curHash || st.lastRevision !== status.revision;
   const pieces = [];
+  let postBudget = 0;
   const pressure = estimateTranscriptPressure(transcriptPath, settings.estimatedContextChars, {
     compactionLimitTokens: settings.compactionLimitTokens || null
   });
+  optional(() => updateWorkMeter(ctx, st, pressure, platform));
   const curCompactCount = pressure.compactCount || 0;
   const prevCompactCount = st.lastCompactCount || 0;
   const curTokens = pressure.mode === "tokens" ? pressure.activeContextTokens || 0 : 0;
   const prevTokens = st.lastObservedTokens || 0;
   const tokenDropDetected = prevTokens >= 1e5 && curTokens > 0 && curTokens <= prevTokens * 0.55;
-  const justCompacted = pressure.available && (curCompactCount > prevCompactCount || tokenDropDetected || pressure.compactDetected && !st.lastCompactDetected && prevCompactCount === 0);
+  const observedCompact = pressure.available && (curCompactCount > prevCompactCount || tokenDropDetected);
+  const justCompacted = (forcePostCompact === true || observedCompact) && !(platform === "codex" && settings.codexPostCompactReinject === false);
   if (outMeta && typeof outMeta === "object") {
     outMeta.justCompacted = Boolean(justCompacted);
   }
-  if (curTokens > 0) st.lastObservedTokens = curTokens;
+  if (pressure.available) st.lastCompactCount = curCompactCount;
+  if (justCompacted && (!curTokens || pressure.lastTurnStepIndex <= pressure.lastCompactStepIndex)) {
+    st.lastObservedTokens = 0;
+    st.ignoreTokensThrough = pressure.lastCompactStepIndex ?? -1;
+  } else if (curTokens > 0 && pressure.lastTurnStepIndex > (st.ignoreTokensThrough ?? -1)) {
+    st.lastObservedTokens = curTokens;
+  }
   if (justCompacted) {
     st.lastCompactDetected = true;
-    st.lastCompactCount = Math.max(curCompactCount, prevCompactCount + 1);
     st.firedPressureTiers = [];
-    const compactSource = pressure.lastCompactKind === "manual" ? "manual:slash-compact" : tokenDropDetected ? "auto:token-drop" : "auto:official-captured";
-    const compactOutcome = runHighFidelityCompaction({
+    st.v5Pushed = [];
+    st.v5Signal = null;
+    const compactSource = forcePostCompact ? `${platform || "host"}:post-compact` : curCompactCount > prevCompactCount && pressure.lastCompactKind === "manual" ? "manual:slash-compact" : tokenDropDetected ? "auto:token-drop" : "auto:official-captured";
+    const compactOutcome = optional(() => runHighFidelityCompaction({
       projectRoot: resolved.projectRoot,
       conversationId,
+      platform,
       source: compactSource,
       transcriptPath,
       previousTokens: prevTokens
-    });
+    }), null);
     const limitTok = pressure.compactionLimitTokens || 256e3;
     const budgetChars = settings.reinjectMaxChars > 0 ? settings.reinjectMaxChars : limitTok <= 3e5 ? 6e3 : limitTok <= 6e5 ? 1e4 : 14e3;
-    const shadowedText = compactOutcome?.shadowedMarkdown || renderShadowedIndex(conversationId, { transcriptPath, maxShown: settings.shadowedIndexMax || 12 });
+    const shadowedText = [
+      compactOutcome?.preCapsule && `\u538B\u524D\u80F6\u56CA\uFF1A\`${compactOutcome.preCapsule}\``,
+      compactOutcome?.capsuleArtifact?.ok && `\u6062\u590D\u80F6\u56CA\uFF1A\`${compactOutcome.capsuleArtifact.capRelFromProj}\``,
+      compactOutcome?.shadowedMarkdown || renderShadowedIndex(conversationId, { transcriptPath, maxShown: settings.shadowedIndexMax || 12 })
+    ].filter(Boolean).join("\n");
     const effectiveSettings = limitTok <= 3e5 ? { ...settings, blockInjection: true } : settings;
     const assembled = assemblePostCompactionContext({
       projectRoot: resolved.projectRoot,
@@ -7172,9 +9838,10 @@ function buildPreInvocationInjection({
       justCompacted: true
     });
     pieces.push(assembled.text);
+    postBudget = budgetChars;
     st.lastInjectedHash = curHash;
     st.lastRevision = status.revision;
-  } else if (st.lastInjectedHash !== curHash || st.lastRevision !== status.revision) {
+  } else if (changed) {
     const selfWritten = Boolean(conversationId) && manifest.lastWriterConversationId && manifest.lastWriterConversationId === conversationId && st.lastRevision !== null;
     if (selfWritten) {
       const compactShadow = renderShadowedIndex(conversationId, { compact: true });
@@ -7189,11 +9856,17 @@ ${compactShadow}` : "")
           projectRoot: resolved.projectRoot
         }).body
       );
+      const views = renderMemoryViews(resolved.projectRoot, conversationId, status, settings, ctx);
+      pieces.push(...[views.state, views.map, views.goals, views.directory].filter(Boolean));
     }
+    if (selfWritten && hotHash !== st.v5HotHash) pieces.push(renderState(resolved.projectRoot, conversationId, ctx));
     st.lastInjectedHash = curHash;
     st.lastRevision = status.revision;
+  } else if (hotHash && hotHash !== st.v5HotHash) {
+    pieces.push(renderState(resolved.projectRoot, conversationId, ctx));
   }
-  const broadcast = getSettingsBroadcast();
+  st.v5HotHash = hotHash;
+  const broadcast = getSettingsBroadcast(platform);
   if ((broadcast.seq || 0) > (st.lastBroadcastSeq || 0)) {
     const diffSummary = Array.isArray(broadcast.changes) && broadcast.changes.length > 0 ? broadcast.changes.map((c) => `${c.label}: ${c.from} \u2192 ${c.to}`).join("\uFF1B") : "\u4F7F\u7528\u8005\u4E3B\u52A8\u63A8\u9001\u4E86\u6700\u65B0\u9762\u677F\u914D\u7F6E";
     pieces.push(
@@ -7202,7 +9875,7 @@ ${compactShadow}` : "")
     st.lastBroadcastSeq = broadcast.seq;
   }
   const nudgeMin = Number(settings.nudgeMinRatio ?? 0.15);
-  if (pressure.available && settings.autoCompact && pressure.ratio >= nudgeMin) {
+  if (!justCompacted && pressure.available && settings.autoCompact && pressure.ratio >= nudgeMin && (!pressure.compactDetected || pressure.lastTurnStepIndex > pressure.lastCompactStepIndex)) {
     const srcLabel = pressure.compactionLimitSource === "configured" ? "\u9762\u677F\u914D\u7F6E" : pressure.compactionLimitSource === "patch-manifest" ? "\u8865\u4E01\u6E05\u5355" : pressure.compactionLimitSource === "measured-checkpoint" ? "\u5B9E\u6D4B\u538B\u7F29\u7EBF" : "\u7A97\u53E3\u57FA\u7EBF";
     const detail = pressure.mode === "tokens" ? `\u4E0A\u4E0B\u6587\u6C34\u4F4D\u5DF2\u8FBE **${pressure.percent}%**\uFF08${pressure.activeContextTokens.toLocaleString()} / ${pressure.compactionLimitTokens.toLocaleString()} tokens [${srcLabel}]\uFF0C\u6A21\u578B \`${pressure.model || "unknown"}\`\uFF0C\u7F13\u5B58\u547D\u4E2D ${pressure.cacheHitPercent}%\uFF09` : `\u4E0A\u4E0B\u6587\u4F30\u7B97\u6C34\u4F4D\u5DF2\u8FBE **${pressure.percent}%**`;
     const highRatio = Number(settings.highFidelityCompactRatio || 0.9);
@@ -7215,7 +9888,8 @@ ${compactShadow}` : "")
       const preRes = runHighFidelityCompaction({
         projectRoot: resolved.projectRoot,
         conversationId,
-        source: "auto:90%",
+        platform,
+        source: `auto:${Math.round(highTierVal * 100)}%`,
         transcriptPath
       });
       if (preRes?.capsuleArtifact?.ok) {
@@ -7244,27 +9918,38 @@ ${compactShadow}` : "")
       }
     }
   }
-  if (Number(settings.turnEndPull) > 0 && st.turnOwed && st.touchedFilesThisTurn.length > 0) {
+  if (Number(settings.turnEndPull) > 0 && st.turnOwed && st.touchedFilesThisTurn.length > 0 && st.owedReminderAt !== st.fileModifiedAt) {
+    const missing = [st.needsLedgerWrite !== false && "`ledger_write`", st.needsTriage && "`ledger_triage`"].filter(Boolean);
     pieces.push(
-      `> \u{1F4DD} **\u53F0\u8D26\u6B20\u8D26\u63D0\u9192**\uFF1A\u4E0A\u4E00\u56DE\u5408\u4FEE\u6539\u4E86 ${st.touchedFilesThisTurn.length} \u4E2A\u6587\u4EF6\u4F46\u5C1A\u672A\u843D\u76D8\u53F0\u8D26/\u5206\u6D41\uFF0C\u672C\u56DE\u5408\u8BF7\u8BB0\u5F97\u540C\u6B65 \`ledger_write\` \u4E0E \`ledger_log_write\`\u3002`
+      `> \u{1F4DD} **\u53F0\u8D26\u6B20\u8D26\u63D0\u9192**\uFF1A\u4FEE\u6539\u4E86 ${st.touchedFilesThisTurn.length} \u4E2A\u6587\u4EF6\uFF0C\u5C1A\u9700\u5B8C\u6210 ${missing.join(" \u4E0E ")}\u3002`
     );
-    st.turnOwed = false;
+    st.owedReminderAt = st.fileModifiedAt;
   }
   if (st.pendingReceipts.length > 0) {
     pieces.push(`> \u2705 **\u53F0\u8D26\u53D8\u66F4\u56DE\u6267**\uFF1A
 ${st.pendingReceipts.map((r) => `> - ${r}`).join("\n")}`);
     st.pendingReceipts = [];
   }
+  const tail = optional(() => dynamicTail(ctx, st, userMessage, activeDoc.content, status.revision));
+  if (tail) pieces.push(tail);
   saveSessionState(conversationId, st);
-  return pieces.length > 0 ? pieces.join("\n\n") : null;
+  const text = pieces.filter(Boolean).join("\n\n");
+  if (postBudget && text.length > postBudget) {
+    const [body, ...extra] = pieces;
+    const footerAt = body.lastIndexOf("\n\n> \u2699\uFE0F \u5F53\u524D\u751F\u6548\u8BBE\u7F6E");
+    const footer = footerAt >= 0 ? body.slice(footerAt) : "";
+    const main = footer ? body.slice(0, footerAt) : body;
+    return clip(packSections([main, ...extra].map((s, i) => [s, i === 0 ? 8 : 1]), postBudget - footer.length) + footer, postBudget);
+  }
+  return text || null;
 }
 
 // packages/core/src/external-compactor.js
 function inspectCompactionHistory(transcriptPath) {
-  if (!transcriptPath || !fs17.existsSync(transcriptPath)) {
+  if (!transcriptPath || !fs22.existsSync(transcriptPath)) {
     return { ok: false, error: "\u672A\u627E\u5230 transcript.jsonl \u6587\u4EF6", events: [] };
   }
-  const raw = fs17.readFileSync(transcriptPath, "utf8");
+  const raw = fs22.readFileSync(transcriptPath, "utf8");
   const parsed = raw.split(/\r?\n/).filter(Boolean).map((line) => {
     try {
       return JSON.parse(line);
@@ -7272,7 +9957,7 @@ function inspectCompactionHistory(transcriptPath) {
       return null;
     }
   }).filter(Boolean);
-  const events = [];
+  const events2 = [];
   let prevTok = 0;
   for (let i = 0; i < parsed.length; i++) {
     const ev = parsed[i];
@@ -7304,7 +9989,7 @@ function inspectCompactionHistory(transcriptPath) {
         }
       }
       const isBrowserCp = String(ev.content || "").startsWith("# Browser Session Checkpoint");
-      events.push({
+      events2.push({
         stepIndex: ev.step_index ?? i,
         time: ev.created_at || "",
         kind: isBrowserCp ? "browser-subagent-checkpoint" : triggeredBySlashCompact ? "manual-slash-compact" : "official-auto-compact",
@@ -7324,8 +10009,8 @@ function inspectCompactionHistory(transcriptPath) {
     ok: true,
     transcriptPath,
     totalSteps: parsed.length,
-    compactionCount: events.length,
-    events
+    compactionCount: events2.length,
+    events: events2
   };
 }
 function buildExternalCompactionBundle({
@@ -7367,7 +10052,7 @@ function buildExternalCompactionBundle({
   const surfaceMap = settings.fileAnchor ? renderSurfaceMap(projectRoot, { limit: 6 }) : "";
   const handoff = getLatestHandoff(projectRoot);
   const headerText = [
-    `# \u9AD8\u4FDD\u771F\u5916\u90E8\u538B\u7F29\u63A5\u529B\u5305 \xB7 ${path19.basename(projectRoot)}\uFF08rev ${manifest.revision || 1} \xB7 ${formatLocalTime(/* @__PURE__ */ new Date(), true)}\uFF09`,
+    `# \u9AD8\u4FDD\u771F\u5916\u90E8\u538B\u7F29\u63A5\u529B\u5305 \xB7 ${path25.basename(projectRoot)}\uFF08rev ${manifest.revision || 1} \xB7 ${formatLocalTime(/* @__PURE__ */ new Date(), true)}\uFF09`,
     `> \u672C\u4F1A\u8BDD\u7531\u5916\u90E8\u9AD8\u4FDD\u771F\u538B\u7F29\u5668\u4ECE\u539F\u4F1A\u8BDD \`${conversationId}\` \u65E0\u635F\u63A5\u529B\u542F\u52A8\u3002\u539F\u4F1A\u8BDD\u5168\u91CF\u9010\u5B57\u8F68\u8FF9\u3001L4 \u4E0E V3 \u80F6\u56CA\u539F\u4EF6\u5B8C\u6574\u4FDD\u7559\u5728\u78C1\u76D8\uFF0C\u9047\u7EC6\u8282\u8BF7\u4E3B\u52A8 \`ledger_recall\` \u8BFB\u539F\u4EF6\u3002`
   ].join("\n");
   const extraZoneASection = nextTaskHint ? `## \u{1F3AF} \u672C\u8F6E\u63A5\u529B\u6307\u5B9A\u7126\u70B9
@@ -7395,7 +10080,7 @@ ${nextTaskHint.trim()}` : "";
   const latestFocusLine = assembled.tailFocus?.substantiveRequests?.slice(-1)?.[0]?.text?.slice(0, 140) || "";
   const slashCompactDirective = [
     `/compact \u8BF7\u4E25\u683C\u4FDD\u7559\u5F53\u524D\u672B\u5C3E\u7126\u70B9\u4E0E\u5E95\u7EBF\u7EA6\u675F\uFF0C\u7981\u6B62\u628A\u5DF2\u5B8C\u6210\u65E7\u95EE\u9898\u91CD\u5224\u4E3A\u73B0\u884C\u4EFB\u52A1\uFF1A`,
-    `\u9879\u76EE=${path19.basename(projectRoot)} (rev ${manifest.revision || 1})\uFF1B`,
+    `\u9879\u76EE=${path25.basename(projectRoot)} (rev ${manifest.revision || 1})\uFF1B`,
     nextTaskHint ? `\u5F53\u524D\u76EE\u6807\uFF1A${nextTaskHint.trim()}\uFF1B` : latestFocusLine ? `\u5F53\u524D\u5C3E\u6BB5\u7126\u70B9\uFF1A${latestFocusLine}\uFF1B` : "",
     ...keeps.length > 0 ? [`\u5FC5\u7559\u4E8B\u9879\uFF1A${keeps.slice(0, 6).join("\uFF1B")}\uFF1B`] : [],
     compactRes.capsuleArtifact?.ok ? `\u9010\u5B57\u80F6\u56CA\u539F\u4EF6\u5DF2\u843D\u76D8\uFF1A${compactRes.capsuleArtifact.capRelFromProj}\u3002` : ""
@@ -7454,8 +10139,8 @@ async function launchRelayConversation({
 }
 
 // packages/core/src/board-service.js
-import fs18 from "node:fs";
-import path20 from "node:path";
+import fs23 from "node:fs";
+import path26 from "node:path";
 var BOARD_MAX_FILE_BYTES = 8 * 1024 * 1024;
 var BOARD_MAX_SCAN_ITEMS = 2e3;
 function getWorkbenchBootstrap({ projectRoot = null, conversationId = null, workspacePaths = [] } = {}) {
@@ -7495,7 +10180,7 @@ function getWorkbenchBootstrap({ projectRoot = null, conversationId = null, work
     extensions
   };
 }
-function listCoreMemoryItems(projectRoot, kind = "all", filter = "") {
+function listCoreMemoryItems(projectRoot, kind = "all", filter = "", { includeRetired = false } = {}) {
   const manifest = readManifest(projectRoot);
   if (!manifest) return { ok: false, error: "\u9879\u76EE\u5C1A\u672A\u521D\u59CB\u5316\u53F0\u8D26\u3002", items: [] };
   const f = String(filter || "").trim().toLowerCase();
@@ -7514,13 +10199,17 @@ function listCoreMemoryItems(projectRoot, kind = "all", filter = "") {
   }
   for (const ck of ["decisions", "goals", "lessons"]) {
     if (kind === "all" || kind === ck) {
-      for (const card of listCards(projectRoot, ck)) {
+      for (const card of listCards(projectRoot, ck, { includeRetired })) {
         items.push({
           kind: ck,
           key: card.key,
           title: card.title,
           etag: card.etag,
           updatedAt: card.updatedAt,
+          v5Status: card.v5.status,
+          statusLabel: card.v5.statusLabel,
+          replacedBy: card.v5.replacedBy,
+          isRetired: card.isRetired,
           isDeprecated: card.isDeprecated,
           stars: card.stars,
           editable: true
@@ -7528,7 +10217,7 @@ function listCoreMemoryItems(projectRoot, kind = "all", filter = "") {
       }
     }
   }
-  const filtered = f ? items.filter((x) => `${x.key} ${x.title}`.toLowerCase().includes(f)) : items;
+  const filtered = f ? items.filter((x) => [x.key, x.title, x.v5Status, x.statusLabel].join(" ").toLowerCase().includes(f)) : items;
   return { ok: true, total: filtered.length, items: filtered };
 }
 function getMemoryItemDetail(projectRoot, kind, key, sectionKey = null) {
@@ -7573,6 +10262,10 @@ function getMemoryItemDetail(projectRoot, kind, key, sectionKey = null) {
       key: card.key,
       title: card.title,
       fields: card.fields,
+      v5: card.v5,
+      v5Status: card.v5.status,
+      isRetired: card.isRetired,
+      replacedBy: card.v5.replacedBy,
       body: card.body,
       content: card.rawClean,
       etag: card.etag,
@@ -7595,6 +10288,8 @@ function saveOrPreviewMemoryItem(projectRoot, {
   fields,
   body,
   content,
+  v5,
+  reason,
   ifMatch,
   preview = false,
   conversationId = "board"
@@ -7643,6 +10338,9 @@ function saveOrPreviewMemoryItem(projectRoot, {
       fields,
       body,
       content,
+      v5,
+      reason,
+      conversationId,
       ifMatch,
       preview,
       preserveUnknownFields: true
@@ -7659,7 +10357,7 @@ function manageExtensionFromBoard(projectRoot, { op = "list", id, name, mode, de
 function scanMarkdownFilesBounded(baseDir, memoryRoot, category, { maxItems = BOARD_MAX_SCAN_ITEMS, filterDirName = null } = {}) {
   const results = [];
   let truncatedByCap = false;
-  if (!baseDir || !fs18.existsSync(baseDir)) {
+  if (!baseDir || !fs23.existsSync(baseDir)) {
     return { items: [], truncatedByCap: false };
   }
   function walk(dir, depth = 0) {
@@ -7669,7 +10367,7 @@ function scanMarkdownFilesBounded(baseDir, memoryRoot, category, { maxItems = BO
     }
     let entries;
     try {
-      entries = fs18.readdirSync(dir, { withFileTypes: true });
+      entries = fs23.readdirSync(dir, { withFileTypes: true });
     } catch {
       return;
     }
@@ -7678,19 +10376,19 @@ function scanMarkdownFilesBounded(baseDir, memoryRoot, category, { maxItems = BO
         truncatedByCap = true;
         break;
       }
-      const full = path20.join(dir, ent.name);
+      const full = path26.join(dir, ent.name);
       try {
-        if (fs18.lstatSync(full).isSymbolicLink()) continue;
+        if (fs23.lstatSync(full).isSymbolicLink()) continue;
       } catch {
         continue;
       }
       if (ent.isDirectory()) {
         walk(full, depth + 1);
       } else if (ent.isFile() && ent.name.endsWith(".md")) {
-        if (filterDirName && path20.basename(dir) !== filterDirName) continue;
+        if (filterDirName && path26.basename(dir) !== filterDirName) continue;
         try {
-          const stat = fs18.statSync(full);
-          const relInMem = path20.relative(memoryRoot, full).replace(/\\/g, "/");
+          const stat = fs23.statSync(full);
+          const relInMem = path26.relative(memoryRoot, full).replace(/\\/g, "/");
           results.push({
             category,
             name: ent.name,
@@ -7753,15 +10451,15 @@ function boardReadOnlyFile(projectRoot, relPathInMemory) {
     return { ok: false, error: "\u7F3A\u5C11\u76F8\u5BF9\u8DEF\u5F84 relPath\u3002" };
   }
   const paths = resolveProjectPaths(projectRoot, manifest);
-  const targetAbs = path20.resolve(paths.memoryRoot, relPathInMemory);
+  const targetAbs = path26.resolve(paths.memoryRoot, relPathInMemory);
   if (!isUnderReal(paths.memoryRoot, targetAbs)) {
     return { ok: false, error: "\u5B89\u5168\u62D2\u7EDD\uFF1A\u53EA\u8BFB\u8DEF\u5F84\u8D8A\u51FA\u8BB0\u5FC6\u76EE\u5F55\u8FB9\u754C\u3002" };
   }
-  if (!fs18.existsSync(targetAbs)) {
+  if (!fs23.existsSync(targetAbs)) {
     return { ok: false, error: `\u6587\u4EF6\u4E0D\u5B58\u5728\uFF1A${relPathInMemory}` };
   }
   try {
-    const lstat = fs18.lstatSync(targetAbs);
+    const lstat = fs23.lstatSync(targetAbs);
     if (lstat.isSymbolicLink()) {
       return { ok: false, error: "\u5B89\u5168\u62D2\u7EDD\uFF1A\u7981\u6B62\u8BFB\u53D6\u7B26\u53F7\u94FE\u63A5\u3002" };
     }
@@ -7780,7 +10478,7 @@ function boardReadOnlyFile(projectRoot, relPathInMemory) {
     const raw = readTextSafe(targetAbs) || "";
     return {
       ok: true,
-      relPath: path20.relative(paths.memoryRoot, targetAbs).replace(/\\/g, "/"),
+      relPath: path26.relative(paths.memoryRoot, targetAbs).replace(/\\/g, "/"),
       bytes: lstat.size,
       updatedAt: formatLocalTime(lstat.mtimeMs, true),
       content: stripFingerprints(raw),
@@ -7813,6 +10511,249 @@ function boardShadowedIndex(conversationId = null) {
     sessions
   };
 }
+
+// packages/core/src/hook-lifecycle.js
+import fs24 from "node:fs";
+import path27 from "node:path";
+import os4 from "node:os";
+var aliases = new Map(Object.entries({
+  PreInvocation: "BeforeTurn",
+  UserPromptSubmit: "BeforeTurn",
+  PreModelRequest: "BeforeTurn",
+  PreToolUse: "BeforeTool",
+  "tool.execute.before": "BeforeTool",
+  PostToolUse: "AfterTool",
+  "tool.execute.after": "AfterTool",
+  PreCompact: "BeforeCompact",
+  PostCompact: "AfterCompact",
+  Stop: "TurnStop"
+}));
+var events = /* @__PURE__ */ new Set(["SessionStart", "BeforeTurn", "BeforeTool", "AfterTool", "BeforeCompact", "AfterCompact", "TurnStop", "PostModelRequest"]);
+function diag(enabled, line) {
+  if (!enabled) return;
+  try {
+    fs24.appendFileSync(path27.join(getLedgerMemoryHome(), "diag.log"), `[${formatLocalTime(/* @__PURE__ */ new Date(), true)}] ${line}
+`);
+  } catch {
+  }
+}
+function decode(value) {
+  if (typeof value === "string" && value.trimStart().startsWith("{")) {
+    try {
+      return JSON.parse(value);
+    } catch {
+    }
+  }
+  return value;
+}
+function* resultObjects(payload) {
+  for (const item of [payload, payload.toolResult, payload.toolResponse, payload.tool_response, payload.result, payload.response]) {
+    const result = decode(item);
+    if (!result || typeof result !== "object") continue;
+    yield result;
+    if (result.structuredContent) yield result.structuredContent;
+    if (result.details) yield result.details;
+    if (Array.isArray(result.content)) for (const part of result.content) {
+      const data = decode(part?.text);
+      if (data && typeof data === "object") yield data;
+    }
+  }
+}
+function hookToolSkipped(payload = {}) {
+  for (const v of resultObjects(payload)) if (v.preview || v.dryRun || v.skipped) return true;
+  return false;
+}
+function hookToolFailure(payload = {}) {
+  for (const v of resultObjects(payload)) {
+    const code = v.exitCode ?? v.exit_code;
+    if (v.error || v.isError || v.is_error || v.ok === false || v.success === false || v.failed === true || /^(?:failed|failure|error|cancelled|canceled|denied|blocked)$/i.test(v.status) || Number(code)) {
+      const detail = v.error?.message || v.error || v.message || v.content?.[0]?.text || v.status || "tool failed";
+      return typeof detail === "string" ? detail : JSON.stringify(detail);
+    }
+  }
+  return null;
+}
+function toolFiles(name, args, changed) {
+  const files = new Set(Array.isArray(changed) ? changed : []);
+  for (const k of ["Path", "path", "filePath", "file_path", "TargetFile", "targetFile", "target_file", "AbsolutePath", "FilePath", "file"]) {
+    if (args[k]) files.add(args[k]);
+  }
+  if (/patch|apply_diff/i.test(name)) {
+    const patch = typeof args === "string" ? args : args.input || args.patch || args.diff || "";
+    for (const m of String(patch).matchAll(/^\*\*\* (?:Update File|Add File|Delete File|Move to):\s*(.+)$/gm)) files.add(m[1].trim());
+  }
+  return [...files].filter((f) => typeof f === "string" && f.trim());
+}
+function isMemoryFile(root, manifest, cwd, file) {
+  if (!manifest) return false;
+  const target = path27.resolve(cwd, file);
+  const paths = resolveProjectPaths(root, manifest);
+  if (target === paths.manifestPath) return true;
+  if (manifest.memoryRoot) return isUnderReal(paths.memoryRoot, target);
+  return Object.entries(paths).some(([k, v]) => typeof v === "string" && (k.endsWith("Dir") ? isUnderReal(v, target) : /(?:Path|File)$/.test(k) && v === target));
+}
+function identity(payload, platform) {
+  const ws = Array.isArray(payload.workspacePaths) ? payload.workspacePaths.filter((p) => typeof p === "string" && p.trim()) : [];
+  const explicit = payload.cwd && !isPluginInstallDir(payload.cwd) ? payload.cwd : ws[0];
+  const id = [payload.conversationId, payload.sessionId, payload.session_id].find((x) => typeof x === "string" && x.trim());
+  const prefix = `${platform}:`;
+  const cid = id?.trim() || `anonymous-${shaHex(payload.transcriptPath || explicit || process.cwd())}`;
+  const rawCid = cid.startsWith(prefix) ? cid.slice(prefix.length) : cid;
+  const sessionKey = normalizeSessionKey(prefix + rawCid, platform);
+  const prev = getSessionContext(sessionKey, platform);
+  const own = prev?.sessionKey === sessionKey ? prev : null;
+  const cwd = explicit || own?.cwd || payload.cwd || process.cwd();
+  const workspacePaths = ws.length ? ws : own?.workspacePaths || [];
+  let transcriptPath = payload.transcriptPath || payload.transcript_path || own?.transcriptPath || null;
+  if (typeof transcriptPath === "string" && /^~[\\/]/.test(transcriptPath)) transcriptPath = path27.join(os4.homedir(), transcriptPath.slice(2));
+  return { rawCid, sessionKey, cwd, workspacePaths, transcriptPath, platform };
+}
+function injection(event, text) {
+  return { ok: true, event, injectText: text || null, injectSteps: text ? [{ systemMessage: { systemMessage: text } }] : [] };
+}
+function beforeTurn(event, payload, context, projectRoot, settings, manifest) {
+  const { rawCid, sessionKey, platform, transcriptPath } = context;
+  const userMessage = [payload.lastUserInput, payload.userMessage, payload.prompt, payload.userText].find((x) => typeof x === "string" && x.trim()) || "";
+  const afterCompact = event === "AfterCompact";
+  if (!afterCompact && userMessage) {
+    const state = loadSessionState(sessionKey);
+    const sig = shaHex(JSON.stringify([payload.turnId ?? payload.turn_id ?? payload.userMessageId, userMessage]));
+    if (state.lastUserTurnSig !== sig || state.hookTurnFinished) {
+      state.lastUserTurnSig = sig;
+      state.hookTurnFinished = false;
+      state.queriedMemoryThisTurn = false;
+      state.epilogueSentThisTurn = false;
+      state.stopRecoverySent = false;
+      if (!state.turnOwed) state.touchedFilesThisTurn = [];
+      saveSessionState(sessionKey, state);
+      recordCapsuleMatter(sessionKey, { userQuote: userMessage, transcriptPath, seq: payload.initialNumSteps }, settings);
+      if (manifest && settings.logLevels?.L4) appendActivityLog(projectRoot, "L4", { platform, conversationId: rawCid, invocationNum: payload.invocationNum, userInput: userMessage });
+    }
+  }
+  const outMeta = {};
+  const main = buildPreInvocationInjection({ ...context, conversationId: sessionKey, userMessage, forcePostCompact: afterCompact, outMeta });
+  const st = loadSessionState(sessionKey);
+  const tail = manifest && renderEpilogueHook({
+    userText: userMessage,
+    enabled: settings.epilogueHook !== false,
+    queriedMemoryThisTurn: !!st.queriedMemoryThisTurn,
+    alreadySentThisTurn: !!st.epilogueSentThisTurn,
+    justCompacted: !!outMeta.justCompacted
+  });
+  if (tail) {
+    st.epilogueSentThisTurn = true;
+    saveSessionState(sessionKey, st);
+  }
+  diag(settings.diagFile, `[${platform}] ${event} cid=${rawCid.slice(0, 8)} mainLen=${main?.length || 0} epilogue=${tail?.triggers?.join(",") || "none"} compacted=${!!outMeta.justCompacted}`);
+  return injection(event, [main, tail?.text].filter(Boolean).join("\n\n"));
+}
+function dispatch(event, payload, context, audit) {
+  const { sessionKey, rawCid, cwd, transcriptPath, platform } = context;
+  recordSessionContext(rawCid, context);
+  const input = { ...context, conversationId: sessionKey };
+  if (event === "SessionStart") return injection(event, buildSessionStartInjection(input));
+  const { projectRoot } = resolveProjectRoot(input);
+  const manifest = readManifest(projectRoot);
+  const settings = resolveEffectiveSettings(manifest, null, platform);
+  const report = (entry) => audit?.({ platform, source: `hook:${event}`, conversationId: rawCid, projectRoot, ...entry });
+  if (event === "PostModelRequest") {
+    const delta = payload.outputTokens ?? payload.token_usage?.output_tokens;
+    if (!manifest || !Number.isFinite(delta) || delta <= 0 || hookToolFailure(payload)) return { ok: true, event, skipped: true };
+    const ctx = v5Context(projectRoot);
+    if (!ctx) return { ok: true, event, skipped: true };
+    const meter = withFileLock(`v5-${shaHex(projectRoot)}`, () => recordV5WorkOutput(ctx.memBase, delta));
+    return { ok: meter?.ok !== false, event, cumOutputTokens: meter?.cumOutputTokens };
+  }
+  if (event === "BeforeTurn" || event === "AfterCompact") {
+    if (event === "AfterCompact" && platform === "codex" && settings.codexPostCompactReinject === false) return { ...injection(event, null), skipped: true };
+    return beforeTurn(event, payload, context, projectRoot, settings, manifest);
+  }
+  if (event === "BeforeCompact") {
+    if (!manifest || settings.highFidelityCompact === false || platform === "codex" && settings.codexPreCompactSolidify === false) return { ok: true, event, skipped: true };
+    const gate = evaluateCompactionGate(sessionKey, settings);
+    const outcome = runHighFidelityCompaction({ projectRoot, conversationId: sessionKey, platform, source: `${platform}:pre-compact`, transcriptPath, tokensBefore: payload.tokensBefore, force: true });
+    return { ok: true, event, gate, outcome };
+  }
+  if (event === "TurnStop") {
+    if (!manifest) return { ok: true, event, decision: "stop" };
+    const state = loadSessionState(sessionKey);
+    const idle = payload.fullyIdle !== false;
+    const normal = !payload.error && (payload.terminationReason === "NO_TOOL_CALL" || platform !== "antigravity" && !payload.terminationReason);
+    const count = state.touchedFilesThisTurn?.length || 0;
+    const recover = !!(idle && normal && settings.stopRecoveryGate && !payload.continuationActive && !payload.stop_hook_active && !(payload.executionNum > 0) && !state.stopRecoverySent && state.turnOwed && count);
+    if (recover) state.stopRecoverySent = true;
+    state.hookTurnFinished = idle && !recover;
+    saveSessionState(sessionKey, state);
+    diag(settings.diagFile, `[${platform}] TurnStop cid=${rawCid.slice(0, 8)} recover=${recover} owed=${state.turnOwed} files=${count}`);
+    if (!recover) return { ok: true, event, decision: "stop" };
+    const missing = [];
+    if (state.needsLedgerWrite !== false) missing.push("ledger_write(target=active) \u66F4\u65B0\u53F0\u8D26\u6B63\u6587");
+    if (state.needsTriage !== false) missing.push("ledger_triage \u5206\u6D41");
+    const reason = `\u3010\u9879\u76EE\u53F0\u8D26 \xB7 Stop \u5F3A\u8FFD\u56DE\u3011\u672C\u56DE\u5408\u4FEE\u6539\u4E86 ${count} \u4E2A\u5DE5\u4F5C\u533A\u6587\u4EF6\uFF0C\u5C1A\u7F3A\uFF1A${missing.join("\u3001")}\u3002\u8BF7\u53EA\u8865\u7F3A\u9879\u540E\u7ED3\u675F\uFF0CL1 \u65E5\u5FD7\u4E0D\u66FF\u4EE3\u53F0\u8D26\u6B63\u6587\u3002`;
+    report({ tool: "StopRecoveryGate", ok: true, blocked: true, summary: reason });
+    return { ok: true, event, decision: "continue", reason };
+  }
+  const name = String(payload.toolCall?.name || payload.toolName || payload.tool_name || "");
+  const args = decode(payload.toolCall?.args ?? payload.toolArgs ?? payload.tool_input ?? {}) || {};
+  const ledgerWrite = /(?:^|[_/.:])ledger_write$/i.test(name);
+  if (event === "BeforeTool") {
+    const key = { codex: "codexBlockPrinciplesExit2", opencode: "opencodeToolExecuteGuard", pi: "piBlockPrinciplesToolCall" }[platform];
+    if ((!key || settings[key] !== false) && !getPrincipleAuthStatus(projectRoot)?.active) {
+      const hit = ledgerWrite && String(args.target).toLowerCase() === "principles" ? { matched: true, reason: "\u4FEE\u6539\u6839\u672C\u539F\u5219\u8BF7\u5148\u8C03\u7528 ledger_principles_access \u7533\u8BF7\u9650\u65F6\u6388\u6743\u6216\u7528 ledger_propose_principle \u63D0\u4EA4\u63D0\u6848\u3002" } : detectPrincipleMutation(projectRoot, name, args, { cwd });
+      if (hit.matched) {
+        report({ tool: name, ok: true, blocked: true, summary: `\u539F\u5219\u9632\u624B\u6ED1\u62E6\u622A\uFF1A${hit.targetName || "PRINCIPLES.md"}` });
+        return { ok: true, event, decision: "force_ask", blocked: true, reason: `\u3010\u9879\u76EE\u53F0\u8D26\u5B89\u5168\u9632\u7EBF\u3011${hit.reason}` };
+      }
+    }
+    return { ok: true, event, decision: "allow", blocked: false };
+  }
+  const error = hookToolFailure(payload);
+  const success = !error && !args.preview && !args.dryRun && !hookToolSkipped(payload);
+  const seq = payload.stepIdx;
+  const files = toolFiles(name, args, payload.changedFiles);
+  const mutates = /(?:^|[_/.:-])(?:write|edit|write_to_file|write_file|edit_file|replace_file_content|multi_replace_file_content|replace_file|multi_replace|apply_patch|apply_diff|patch|create_file|delete_file)$/i.test(name);
+  if (error) recordCapsuleMatter(sessionKey, { errorText: `[${name}] ${error}`, transcriptPath, seq }, settings);
+  if (success && isMemoryQueryTool(name)) markMemoryQueried(sessionKey);
+  for (const file of files) {
+    const write = mutates || Array.isArray(payload.changedFiles) && payload.changedFiles.includes(file);
+    if (manifest && settings.logLevels?.L2) appendActivityLog(projectRoot, "L2", { platform, conversationId: rawCid, stepIdx: seq, tool: name, op: error ? "failed" : !success ? "preview" : write ? "write" : "read", file });
+    if (write && success && !ledgerWrite && !isMemoryFile(projectRoot, manifest, cwd, file)) {
+      markFileModified(sessionKey, file);
+      recordCapsuleMatter(sessionKey, { changedFile: file, transcriptPath, seq }, settings);
+    }
+  }
+  if (manifest && settings.logLevels?.L3) appendActivityLog(projectRoot, "L3", { platform, conversationId: rawCid, stepIdx: seq, tool: name, error: error || void 0 });
+  if (success && !mutates && !payload.changedFiles?.length && files.length && /(?:^|[_/.:])(?:view_file|read|read_file)$/i.test(name)) {
+    const st = loadSessionState(sessionKey);
+    st.recentReadFiles = [.../* @__PURE__ */ new Set([...st.recentReadFiles || [], ...files])].slice(-10);
+    saveSessionState(sessionKey, st);
+  }
+  const writesActive = ledgerWrite && ["active", "ledger"].includes(args.target ?? "active");
+  const triages = /(?:^|[_/.:])ledger_triage$/i.test(name);
+  const logs = /(?:^|[_/.:])ledger_log_write$/i.test(name);
+  if (success && (ledgerWrite || logs || triages)) {
+    const targetId = args.conversationId || args.sessionId;
+    const targetRoot = args.projectRoot || args.root;
+    if ((!targetId || targetId === sessionKey || targetId === rawCid) && (!targetRoot || path27.relative(projectRoot, path27.resolve(cwd, targetRoot)) === "")) {
+      markLedgerProgress(sessionKey, { kind: writesActive ? "write" : triages ? "triage" : "log" });
+    }
+  }
+  report({ tool: name || "unknown", ok: !error, blocked: false, error, summary: files.length ? `\u64CD\u4F5C\u6587\u4EF6 ${path27.basename(files[0])}` : "" });
+  return { ok: true, event };
+}
+function dispatchHookLifecycle(rawEvent, payload = {}, { audit } = {}) {
+  const raw = rawEvent || payload.hookEventName || payload.event;
+  const event = aliases.get(raw) || raw;
+  if (!events.has(event)) return { ok: true, event, unhandled: true };
+  const platform = String(payload.platform || "generic").toLowerCase();
+  const enabled = readJsonSafe(path27.join(getLedgerMemoryHome(), "platform-state.json"), null)?.enabled;
+  if (enabled?.[platform] === false) {
+    const decision2 = event === "BeforeTool" ? "allow" : event === "TurnStop" ? "stop" : void 0;
+    return { ...injection(event, null), bypassed: true, blocked: false, decision: decision2 };
+  }
+  const context = identity(payload, platform);
+  return withFileLock(`hook-${shaHex(context.sessionKey)}`, () => dispatch(event, payload, context, audit));
+}
 export {
   BACKUP_DIR,
   BOARD_MAX_FILE_BYTES,
@@ -7827,10 +10768,10 @@ export {
   EXPERIENCE_KINDS,
   EXTENSION_MODES,
   FILE_ANCHOR_WEIGHTS,
-  FP_MARK,
+  FP_MARK2 as FP_MARK,
   FP_MARK_V3,
   FP_MARK_V4,
-  FP_VERSION,
+  FP_VERSION2 as FP_VERSION,
   GOAL_STATUS_LABEL,
   HOT_FILES,
   LEGACY_KEY_ALIASES,
@@ -7855,15 +10796,33 @@ export {
   PROTOCOL_V2,
   PROTOCOL_V3,
   PROTOCOL_V4,
+  PROTOCOL_V5,
+  SCAN_BUDGET_BY_AREA,
   SETTING_SPECS,
   TAIL_BUDGET_RATIO,
   TAIL_RATIO,
+  V5_CONFIDENCE_LIST,
+  V5_COOLING_TIERS,
+  V5_DEFAULT_DONE_COOL_OUTPUT_TOKENS,
+  V5_DEFAULT_IDLE_COOL_OUTPUT_TOKENS,
+  V5_POINTER_SECTION_HEADING,
+  V5_PROTOCOL_VERSION,
+  V5_RECALL_MAX_DECISIONS,
+  V5_RECALL_MAX_LESSONS,
+  V5_STATE_JSON_REL,
+  V5_STATE_MD_REL,
+  V5_STATUS_LIST,
+  V5_STATUS_SPECS,
+  V5_UPGRADE_PROGRESS_REL,
+  V5_WORK_METER_REL,
   anchorFiles,
   appendActivityLog,
   appendAuditLog,
   appendJournalEntry,
+  applyV5HeaderToText,
   archiveActiveEntries,
   archiveSegmentOf,
+  areaInventoryOf,
   assemblePostCompactionContext,
   backupBeforeWrite,
   backupPathOf,
@@ -7878,31 +10837,36 @@ export {
   buildExternalCompactionBundle,
   buildPreInvocationInjection,
   buildSessionStartInjection,
+  buildV5BlockArchivePlan,
   capabilitiesFilePath,
   capsuleDirRel,
+  commitV5UpgradeBatch,
   computeEtag,
   conformProjectLedger,
   countLines,
   decayExpiredTriageKeep,
   decidePrincipleProposal,
   declaredDateMs,
-  decodeKey,
+  decodeKey2 as decodeKey,
   detectActualCompactionLimit,
   detectEpilogueTriggers,
   detectPrincipleMutation,
   detectStaleLedgerBanners,
   diffSettings,
   discoverSubprojects,
+  dispatchHookLifecycle,
   editActiveLedgerSection,
   encodeKey,
   ensureDir,
   estimateTranscriptPressure,
   evaluateCompactionGate,
+  evaluateV5CoolingCandidates,
   evidenceLevelOf,
   executeTriage,
   extractCycleTailFocus,
   extractEntryLines,
   extractFingerprint,
+  extractV5ActiveBlocks,
   fileAnchorDims,
   findManifestFile,
   fingerprintBrandOf,
@@ -7933,11 +10897,13 @@ export {
   getWorkbenchBootstrap,
   grantPrincipleAuthWindow,
   hasAnyManifest,
-  identityCheck,
+  hookToolFailure,
+  hookToolSkipped,
+  identityCheck2 as identityCheck,
   initProjectLedger,
   inspectCompactionHistory,
   isAbsoluteAnywhere,
-  isFingerprintLine,
+  isFingerprintLine2 as isFingerprintLine,
   isFingerprintLinkLine,
   isHotFile,
   isInlineBeaconIn,
@@ -7967,17 +10933,20 @@ export {
   markFileModified,
   markLedgerProgress,
   markMemoryQueried,
+  markV5CardSuperseded,
   maxDecisionRefOf,
   migrateLegacySettingsInput,
   migrateProjectLedger,
   newProjectId,
   nextCardKey,
+  nextV5UpgradeBatch,
   normalizePathKey,
   normalizePressureTiers,
   normalizeSessionKey,
   normalizeSettings,
   parseCardContent,
   parseMarkdownSections,
+  parseV5Header,
   persistCapsuleArtifact,
   platformSettingsFilePath,
   proposePrinciple,
@@ -7993,11 +10962,17 @@ export {
   readManifest,
   readShadowedStore,
   readTextSafe,
+  readV5HotSessions,
+  readV5UpgradeProgress,
+  readV5WorkMeter,
+  rebindV5ProjectCards,
   recallTranscript,
   recordCapsuleMatter,
   recordSessionContext,
   recordShadowedSegment,
+  recordV5WorkOutput,
   recoverManifestFromFingerprints,
+  refreshV5StateFile,
   refuseMemoryRoleCollision,
   registerExtension,
   registerKnownProject,
@@ -8007,7 +10982,7 @@ export {
   renderCardMarkdown,
   renderDualKeepSection,
   renderEpilogueHook,
-  renderFingerprintLine,
+  renderFingerprintLine2 as renderFingerprintLine,
   renderGoalTree,
   renderPostCompactionFourQuestions,
   renderRecentWorkSection,
@@ -8015,6 +10990,10 @@ export {
   renderSurfaceMap,
   renderTailFocusSection,
   renderUnenabledCapabilitiesAndUpgrade,
+  renderV5MemoryMap2,
+  renderV5MicroCapsule,
+  renderV5StateInjectionBlock,
+  renderV5SummaryCallout,
   resetPlatformSettings,
   resolveEffectiveSettings,
   resolveProjectPaths,
@@ -8022,17 +11001,23 @@ export {
   resolveRealSafe,
   resolveTranscriptPath,
   runHighFidelityCompaction,
+  runV5DynamicRecall,
+  runV5Tool,
   saveCycleState,
   saveOrPreviewMemoryItem,
   savePanelSettings,
   savePlatformSettings,
   saveSessionState,
+  saveV5HotState,
+  scanBudgetOfArea,
   scanFingerprints,
   scanMemorySurface,
+  scanV5CardsForRecall,
+  scanV5LegacyBacklog,
   scoreLedgerBlock,
   searchMemory,
   setSessionLock,
-  sha8Of,
+  sha8Of2 as sha8Of,
   shaHex,
   shouldUseTailFocus,
   splitChangeRegister,
@@ -8042,10 +11027,20 @@ export {
   starCountOf,
   stripFingerprints,
   syncManifestMirror,
+  touchV5BlockUsage,
+  updateV5SessionHotState,
+  v5Context,
+  v5CoolingTokensOf,
+  v5NormalizeBlockKey,
+  v5NormalizeList,
+  v5NormalizeStatus,
+  v5StatusSpecOf,
+  v5TaskRelevanceOf,
   validateCardFields,
   verifyManifestMirror,
   withFileLock,
   withFileLockAsync,
+  withProjectWriter,
   writeActiveLedger,
   writeCapabilityManifest,
   writeCard,
@@ -8057,5 +11052,6 @@ export {
   writeManifestSynced,
   writePrinciplesWithAuth,
   writeProblemNote,
-  writeTurnSummaryL1
+  writeTurnSummaryL1,
+  writeV5WorkMeter
 };
