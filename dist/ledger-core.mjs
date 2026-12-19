@@ -8320,6 +8320,7 @@ function runHighFidelityCompaction({
   platform = null
 } = {}) {
   const cid = conversationId || "default";
+  if (projectRoot) projectRoot = resolveRealSafe(projectRoot);
   const manifest = projectRoot ? readManifest(projectRoot) : null;
   const settings = resolveEffectiveSettings(manifest, null, platform);
   const now = /* @__PURE__ */ new Date();
@@ -10739,7 +10740,7 @@ function dispatch(event, payload, context, audit) {
   if (success && (ledgerWrite || logs || triages)) {
     const targetId = args.conversationId || args.sessionId;
     const targetRoot = args.projectRoot || args.root;
-    if ((!targetId || targetId === sessionKey || targetId === rawCid) && (!targetRoot || path27.relative(projectRoot, path27.resolve(cwd, targetRoot)) === "")) {
+    if ((!targetId || targetId === sessionKey || targetId === rawCid) && (!targetRoot || normalizePathKey(projectRoot) === normalizePathKey(path27.resolve(cwd, targetRoot)))) {
       markLedgerProgress(sessionKey, { kind: writesActive ? "write" : triages ? "triage" : "log" });
     }
   }
